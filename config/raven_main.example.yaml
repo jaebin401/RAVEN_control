@@ -19,3 +19,24 @@ joints:
     wall_kd_nm_s_rad: 1.8
   upperArm_Joint: *example_wall
   foreArm_Joint: *example_wall
+
+# POSITION은 실측과 단계별 검증이 끝나기 전까지 잠근다.
+position:
+  enabled: false
+  enable_sequence_confirmed: false
+  zero_pose_confirmed: false
+  travel_limits_confirmed: false
+  gravity_confirmed: false
+  power_confirmed: false
+  motion_enabled: false
+  script_enabled: false
+  teach_enabled: false
+stand:
+  geometry_confirmed: false
+  home_corridor_confirmed: false
+  geometry_source: ""
+  measurement_record: ""
+  # table_z_m, required_clearance_m, access_j1_rad는 실측으로 채운다.
+  # boxes 항목은 center_m, size_m, yaw_rad로 구성한다.
+  # link_envelopes의 upperArm_link, foreArm_link에는
+  # capsules 항목별 a_m, b_m, radius_m를 실측으로 채운다.

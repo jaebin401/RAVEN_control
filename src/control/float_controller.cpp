@@ -62,6 +62,13 @@ void FloatController::reset() noexcept
     walls_ = {};
 }
 
+void FloatController::disarmWalls() noexcept
+{
+    walls_ = {};
+    for (auto& wall : walls_)
+        wall.armed = false;
+}
+
 FloatCalculation FloatController::calculate(
     const dynamics::JointVector& positions, const std::array<bool, 3>& stale,
     const std::array<bool, 3>& new_sample, double alpha, double kd,

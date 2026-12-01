@@ -3,6 +3,7 @@
 #include "raven_control/control/float_controller.hpp"
 #include "raven_control/safety/safety_supervisor.hpp"
 
+#include "raven_control/control/position_controller.hpp"
 #include <functional>
 #include <memory>
 
@@ -21,6 +22,15 @@ struct ControlSample {
     dynamics::JointVector transmitted{};
     dynamics::JointVector transmitted_kd{};
     std::array<bool, 3> sent{};
+    unsigned position_step=0,position_source=0;
+    bool path_certified=false;
+    std::size_t segment=0;
+    int pending=0;
+    bool position_locked=false;
+    double brake_rate=0,certified_clearance_m=0;
+    std::array<control::PositionCommand,3> position_requested{},position_sent{};
+    dynamics::JointVector position_error{},drive_base{},drive_total{};
+    std::array<bool,3> speed_limited{};
 };
 
 class ControlLog {

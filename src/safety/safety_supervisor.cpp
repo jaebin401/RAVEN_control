@@ -102,7 +102,7 @@ bool SafetySupervisor::movedFrom(const dynamics::JointVector& positions,
 
 bool SafetySupervisor::onStand(const FeedbackSet& feedback, const config::FloatSetup& setup,
                                const dynamics::JointVector& ratios, Clock::time_point now,
-                               bool active) const
+                               bool active, bool require_wall_clearance) const
 {
     for (std::size_t i = 0; i < feedback.size(); ++i) {
         const auto& sample = feedback[i];
@@ -112,11 +112,17 @@ bool SafetySupervisor::onStand(const FeedbackSet& feedback, const config::FloatS
             now-sample.received_at > (active ? 60ms : 100ms) ||
             std::abs(sample.position_rad) > 3*radians_per_degree ||
             (active && !sample.operation_feedback_valid) || sample.hard_limit_violation ||
-            sample.position_rad <= setup.walls[i].min_rad+uncertainty ||
-            sample.position_rad >= setup.walls[i].max_rad-uncertainty || !windows_[i].stable(now))
+            (require_wall_clearance && (sample.position_rad <= setup.walls[i].min_rad+uncertainty ||
+             sample.position_rad >= setup.walls[i].max_rad-uncertainty)) || !windows_[i].stable(now))
             return false;
     }
     return true;
+}
+
+bool SafetySupervisor::motionStable(Clock::time_point now) const noexcept
+{
+    return std::all_of(windows_.begin(), windows_.end(),
+                       [now](const auto& window) { return window.stable(now); });
 }
 
 bool SafetySupervisor::enableFeedbackReady(

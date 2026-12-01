@@ -25,7 +25,7 @@ constexpr double wall_delay_bound_s = 0.06;
 
 #if RAVEN_HAS_YAML_CPP
 void knownKeys(const YAML::Node& node, std::initializer_list<std::string_view> keys,
-               const std::string& path, FloatSetup& result)
+               const std::string& path, FloatSetup& result, bool root = false)
 {
     if (!node.IsMap()) {
         result.reasons.push_back(path + " must be a mapping");
@@ -38,6 +38,8 @@ void knownKeys(const YAML::Node& node, std::initializer_list<std::string_view> k
             continue;
         }
         const auto name = item.first.Scalar();
+        if (root && (name == "position" || name == "stand"))
+            continue; // POSITION reports its own configuration errors.
         if (std::find(keys.begin(), keys.end(), name) == keys.end() ||
             std::find(seen.begin(), seen.end(), name) != seen.end())
             result.reasons.push_back(path + ": unknown or duplicate key " + name);
@@ -61,7 +63,7 @@ void readFile(const std::string& path, FloatSetup& result)
     const auto root = YAML::LoadFile(path);
     knownKeys(root, {"float_enabled", "hand_limits_confirmed", "voltage_warning_v",
                      "temperature_warning_c", "overspeed_rad_s", "log_directory", "joints"},
-              path, result);
+              path, result, true);
     for (const auto* flag : {"float_enabled", "hand_limits_confirmed"}) {
         const auto value = read<std::string>(root, flag, result, path);
         if (value != "true")
@@ -173,6 +175,8 @@ FloatSetup prepareFloat(const std::string& path, const MotorRuntimeConfig& motor
         }
         if (setup.reasons.empty()) {
             const auto bound = model->conservativeTorqueBounds(low, high);
+            setup.checked_gravity_bound=bound;setup.checked_lower=low;setup.checked_upper=high;
+            setup.checked_urdf_path=motors.gravity_compensation.urdf_path;
             for (std::size_t i = 0; i < joint_names.size(); ++i) {
                 if (!(1.05 * setup.scale * bound[i] <= setup.gravity_limit_nm[i]))
                     setup.reasons.push_back(std::string(joint_names[i]) +

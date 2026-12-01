@@ -1,6 +1,8 @@
 #pragma once
 
 #include "raven_control/config/raven_main_config.hpp"
+#include "raven_control/config/position_setup.hpp"
+#include "raven_control/control/position_wire.hpp"
 #include "raven_control/input/operator_event.hpp"
 #include "raven_control/logging/control_log.hpp"
 #include "raven_control/runtime/mode_manager.hpp"
@@ -15,7 +17,8 @@ class MotorSession {
 public:
     MotorSession(const config::MotorRuntimeConfig& config,
                  safety::JointLimiterMap limits, hal::MotorDriver::Now now = Clock::now,
-                 const config::FloatSetup* setup = nullptr, logging::ControlLog* log = nullptr);
+                 const config::FloatSetup* setup = nullptr, logging::ControlLog* log = nullptr,
+                 const config::PositionSetup* position_setup = nullptr);
 
     // Constructing a session validates configuration without opening CAN.
     void start(std::unique_ptr<hal::CanTransport> transport, Clock::time_point now);
@@ -23,6 +26,7 @@ public:
     [[nodiscard]] ModeManager& modes() noexcept { return modes_; }
     void runOff(const CyclePlan& plan, Clock::time_point now);
     void enableOrSendZero(bool activate, Clock::time_point now);
+    void runPosition(Clock::time_point now);
     void runFloat(const control::FloatCommands& commands, Clock::time_point now);
     void sendDescent(Clock::time_point now);
     void runStopping(const CyclePlan& plan, Clock::time_point now);
@@ -48,6 +52,8 @@ private:
         hal::CanSendResult sendDetailed(const hal::CanFrame& frame) override;
         void beginEnable() noexcept;
         void permitMit(FloatPhase phase, const control::FloatCommands& commands) noexcept;
+        void permitPosition(const std::array<control::PositionWirePermit, 3>& commands,
+                            const control::PositionLimits& limits) noexcept;
         void disable() noexcept;
         void allowRunMode(bool allow) noexcept { allow_run_mode_ = allow; }
         hal::CanReceiveResult receive(
@@ -77,6 +83,11 @@ private:
         dynamics::JointVector last_torque_{};
         dynamics::JointVector last_kd_{};
         control::FloatCommands permitted_{};
+        std::array<control::PositionWirePermit, 3> permitted_position_{};
+        const control::PositionLimits* position_limits_ = nullptr;
+        bool position_frame_rejected_ = false;
+        std::array<std::optional<control::PositionCommand>, 3> last_position_{};
+        std::array<std::optional<control::PositionCommand>, 3> last_position_requested_{};
         FloatPhase wire_phase_ = FloatPhase::Off;
         bool authorizing_enable_ = false;
         bool allow_run_mode_ = false;
@@ -99,6 +110,14 @@ private:
     void resetRunModeRequests(Clock::time_point now);
     void refreshRunModeRequests(Clock::time_point now);
     void sendFloatCommands(control::FloatCommands commands, Clock::time_point now);
+    [[nodiscard]] const auto& positionLastSent() const noexcept { return transport_.last_position_; }
+    [[nodiscard]] const auto& positionLastRequested() const noexcept { return transport_.last_position_requested_; }
+    [[nodiscard]] const auto& positionLastDamping() const noexcept { return transport_.last_kd_; }
+    [[nodiscard]] bool positionFullGains() const noexcept;
+    enum class PositionSend { Complete, Interrupted, Descend, Stop };
+    [[nodiscard]] PositionSend sendPositionBatch(
+        const std::array<control::PositionWirePermit, 3>& requested,
+        const dynamics::JointVector& alpha, Clock::time_point now);
     void logCycle(const safety::FeedbackSet& feedback, Clock::time_point now) noexcept;
 
     safety::JointLimiterMap limits_;
@@ -110,6 +129,8 @@ private:
     Clock::duration control_period_;
     const config::FloatSetup* setup_;
     logging::ControlLog* log_;
+    const config::PositionSetup* position_setup_;
+    config::FloatSetup position_protection_;
     std::optional<control::FloatController> controller_;
     safety::SafetySupervisor safety_;
     ModeManager modes_;
@@ -119,6 +140,7 @@ private:
     std::array<Clock::time_point, 3> last_sent_{};
     std::array<bool, 3> sent_{};
     control::FloatCommands last_commands_{};
+    std::array<control::PositionCommand,3> position_requested_{};
     Clock::time_point next_fast_position_{};
     Clock::time_point next_fast_voltage_{};
     Clock::time_point run_mode_after_{};

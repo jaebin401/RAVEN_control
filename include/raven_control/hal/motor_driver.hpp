@@ -88,6 +88,7 @@ enum class MotorCommandResult {
     CanWriteWouldBlock,
     HoldNotLatched,
     NotAttempted,
+    CanWriteRejected,
 };
 
 [[nodiscard]] const char* toString(MotorCommandResult result) noexcept;
@@ -97,7 +98,7 @@ public:
     using Clock = std::chrono::steady_clock;
     using Now = std::function<Clock::time_point()>;
     enum class PowerFrameFormat { LegacyEmpty, Rs02ZeroPadded };
-    enum class ControlPolicy { Position, Float };
+    enum class ControlPolicy { Position, Float, Supervised };
 
     MotorDriver(
         CanTransport& transport,

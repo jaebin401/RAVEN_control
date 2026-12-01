@@ -5,6 +5,7 @@
 #include "raven_control/safety/joint_limiter.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,9 @@ struct FloatSetup {
     double scale = 0;
     dynamics::JointVector gravity_limit_nm{};
     std::unique_ptr<dynamics::GravityModel> model;
+    std::optional<dynamics::JointVector> checked_gravity_bound;
+    dynamics::JointVector checked_lower{},checked_upper{};
+    std::string checked_urdf_path;
     std::vector<std::string> reasons;
     std::string log_directory;
 

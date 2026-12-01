@@ -185,7 +185,7 @@ void MotorSession::sendFloatCommands(
         double actual = last_torque_[i];
         const auto result = driver_.sendMitCommand(joint_names[i], cmd.target_rad, 0, 0,
                                                     cmd.kd_nm_s_rad, cmd.torque_nm, &actual);
-        if (!finished(result)) {
+        if (!finished(result) || (position_setup_ && result == MotorCommandResult::TargetClamped)) {
             all_sent = false;
             skip_telemetry_ = true;
             if (modes_.phase_ == FloatPhase::Restore)
@@ -215,9 +215,31 @@ void MotorSession::sendFloatCommands(
 void MotorSession::logCycle(const safety::FeedbackSet& feedback, Clock::time_point now) noexcept
 {
     if (log_) {
-        log_->push({now, loop_delay_, static_cast<std::uint8_t>(modes_.phase_),
+        logging::ControlSample record{now, loop_delay_, static_cast<std::uint8_t>(modes_.phase_),
                     modes_.float_notice_, modes_.ramp_.alpha, driver_.stopConfirmed(), driver_.faultLatched(), feedback,
-                    last_commands_, last_torque_, transport_.last_kd_, sent_});
+                    last_commands_, last_torque_, transport_.last_kd_, sent_};
+        if(modes_.phase_==FloatPhase::Position) {
+            record.position_step=static_cast<unsigned>(modes_.position_ramp_.phase());
+            record.segment=modes_.motion_source_.segment();record.pending=modes_.position_pending_;
+            record.position_locked=modes_.position_locked_hold_;record.brake_rate=modes_.position_brake_rate_;
+            record.path_certified=modes_.motion_source_.active() || modes_.joint_jog_.active();
+            if(record.path_certified) {
+                record.certified_clearance_m=modes_.joint_jog_.active() ? modes_.position_jog_clearance_ : modes_.motion_source_.clearance();
+                record.position_source=modes_.joint_jog_.active() ? 4 :
+                    modes_.motion_source_.kind()==safety::PathKind::Home ? 1 :
+                    modes_.motion_source_.kind()==safety::PathKind::Script ? 2 :
+                    modes_.motion_source_.kind()==safety::PathKind::Playback ? 3 : 6;
+            } else if(modes_.position_releasing_)record.position_source=5;
+            record.position_requested=position_requested_;
+            for(std::size_t i=0;i<3;++i)if(transport_.last_position_[i]) {
+                const auto& cmd=*transport_.last_position_[i];record.position_sent[i]=cmd;
+                record.position_error[i]=cmd.q_rad-feedback[i].position_rad;
+                record.drive_base[i]=cmd.kp_nm_rad*record.position_error[i]+cmd.feedforward_nm;
+                record.drive_total[i]=record.drive_base[i]+cmd.kd_nm_s_rad*cmd.speed_rad_s;
+                record.speed_limited[i]=std::abs(cmd.speed_rad_s)+88.0/65535 < std::abs(position_requested_[i].speed_rad_s);
+            }
+        }
+        log_->push(record);
     }
 }
 

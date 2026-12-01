@@ -34,6 +34,15 @@ bool writeSample(std::FILE* file, const ControlSample& record)
             record.transmitted_kd[i], cmd.wall_depth_rad, record.sent[i]) < 0)
             return false;
     }
+    if(std::fprintf(file,",%u,%zu,%d,%d,%.7f,%.7f,%u,%d",record.position_step,record.segment,record.pending,
+        record.position_locked,record.brake_rate,record.certified_clearance_m,record.position_source,record.path_certified)<0)return false;
+    for(std::size_t i=0;i<3;++i) {
+        const auto& want=record.position_requested[i];const auto& actual=record.position_sent[i];
+        if(std::fprintf(file,",%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%.7f,%d",
+            want.q_rad,want.speed_rad_s,want.kp_nm_rad,want.kd_nm_s_rad,want.feedforward_nm,
+            actual.q_rad,actual.speed_rad_s,actual.kp_nm_rad,actual.kd_nm_s_rad,actual.feedforward_nm,
+            record.position_error[i],record.drive_base[i],record.drive_total[i],record.speed_limited[i])<0)return false;
+    }
     return std::fputc('\n', file) != EOF && std::fflush(file) == 0;
 }
 
@@ -73,6 +82,11 @@ ControlLog::ControlLog(const std::string& directory) : shared_(std::make_shared<
             if (std::fprintf(file, ",j%u_%s", i, label) < 0)
                 throw std::runtime_error("Cannot write FLOAT log header");
     }
+    if(std::fprintf(file,",position_step,position_segment,position_pending,position_locked,brake_rate,certified_clearance_m,position_source,path_certified")<0)
+        throw std::runtime_error("Cannot write POSITION log header");
+    for(unsigned i=0;i<3;++i)for(const auto* label:{"requested_qd","requested_wd","requested_kp","requested_kd","requested_ff",
+        "sent_qd","sent_wd","sent_kp","sent_kd","sent_ff","error","drive_base","drive_total","speed_limited"})
+        if(std::fprintf(file,",p_j%u_%s",i,label)<0)throw std::runtime_error("Cannot write POSITION log header");
     if (std::fputc('\n', file) == EOF || std::fflush(file) != 0)
         throw std::runtime_error("Cannot flush FLOAT log header");
     start([file](const auto& record){ return writeSample(file,record); });

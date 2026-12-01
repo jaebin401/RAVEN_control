@@ -59,6 +59,17 @@ public:
              (frame.id & 0xFF) != fail_stop_motor);
     }
 
+    raven_control::hal::CanSendResult sendDetailed(const raven_control::hal::CanFrame& frame) override
+    {
+        if (communicationType(frame) == COMM_OPERATION_CONTROL && mit_failure) {
+            sent.push_back(frame);
+            return *mit_failure;
+        }
+        return CanTransport::sendDetailed(frame);
+    }
+
+    std::optional<raven_control::hal::CanSendResult> mit_failure;
+
     raven_control::hal::CanReceiveResult receive(
         raven_control::hal::CanFrame& frame,
         std::chrono::milliseconds) override
@@ -1389,6 +1400,39 @@ void testOutOfRangeTorqueLatchesAndStopsAll()
           "out-of-range torque must stop every configured motor");
 }
 
+void testSupervisedDoesNotHideRuntimeFaultHandling()
+{
+    using namespace std::chrono_literals;
+    using namespace raven_control::hal;
+    FakeCanTransport transport;
+    auto clock = MotorDriver::Clock::time_point{1s};
+    MotorDriver driver(transport, motorMap(), limiters(true), HOST_ID, 250ms,
+        [&] { return clock; }, MotorDriver::PowerFrameFormat::Rs02ZeroPadded,
+        MotorDriver::ControlPolicy::Supervised);
+    queueHealthyFeedback(transport);
+    driver.poll();
+    check(driver.requestRunModes(), "supervised OFF policy can read run_mode");
+    check(driver.enableAll() == MotorCommandResult::Sent, "supervised fixture enables");
+
+    const auto stops = countFrames(transport, COMM_STOP);
+    const auto before_clamp = transport.sent.size();
+    check(driver.sendMitCommand("joint_1", 0.95, 0, 40, 3, 0) == MotorCommandResult::TargetClamped &&
+          transport.sent.size() == before_clamp, "supervised clamp is reported without issuing a frame");
+
+    transport.mit_failure = CanSendResult::WouldBlock;
+    check(driver.sendMitCommand("joint_1", 0, 0.1, 40, 3, 0) == MotorCommandResult::CanWriteWouldBlock,
+          "supervisor receives transient failure");
+    transport.mit_failure = CanSendResult::Rejected;
+    check(driver.sendMitCommand("joint_1", 0, 0.1, 40, 3, 0) == MotorCommandResult::CanWriteRejected &&
+          countFrames(transport, COMM_STOP) == stops && !driver.faultLatched(),
+          "gate rejection remains distinct without an implicit stop");
+
+    transport.mit_failure = CanSendResult::Error;
+    check(driver.sendMitCommand("joint_1", 0, 0.1, 40, 3, 0) == MotorCommandResult::CanWriteFailure &&
+          countFrames(transport, COMM_STOP) == stops + 3 && driver.faultLatched(),
+          "permanent send failure still stops and latches");
+}
+
 }  // namespace
 
 int main()
@@ -1423,6 +1467,7 @@ int main()
     testC5StopConfirmationRequiresAllResetReports();
     testInvalidTargetLatchesAndStopsAll();
     testOutOfRangeTorqueLatchesAndStopsAll();
+    testSupervisedDoesNotHideRuntimeFaultHandling();
 
     if (failures != 0) {
         std::cerr << failures << " motor driver safety test(s) failed\n";

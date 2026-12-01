@@ -29,10 +29,10 @@ struct JointObservation {
 enum class FloatPhase : std::uint8_t {
     Off, Preparing, Enabling, RampUp, ReleaseDamping, Float, Damped,
     SupportDamping, RampDown, SupportCheck, ZeroBeforeStop, Restore, Descent, Stopping,
-    ResumeDamping, CompensationInterrupted
+    ResumeDamping, CompensationInterrupted, Position
 };
 
-enum class FloatPromptKind : std::uint8_t { Enable, Resume, CheckSupport, StopDescent };
+enum class FloatPromptKind : std::uint8_t { Enable, Resume, CheckSupport, StopDescent, PositionSupport, PositionEntry, PositionUnlock, MotionStart };
 
 struct FloatPrompt {
     std::uint64_t id = 0;
@@ -47,6 +47,14 @@ struct RobotState {
     double float_alpha = 0;
     std::optional<FloatPrompt> float_prompt;
     std::string float_notice;
+    std::string teach_notice,teach_path;
+    bool position_active=false,position_locked=false,position_checking=false;
+    unsigned position_step=0;
+    double jog_remaining_rad=0;
+    int position_pending=0;
+    std::size_t position_segment=0,position_remaining=0;
+    std::size_t teach_points=0;
+    bool teach_recording=false;
     std::uint64_t log_lost = 0;
     bool log_failed = false;
     bool exit_requested = false;

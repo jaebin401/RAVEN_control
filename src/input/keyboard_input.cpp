@@ -182,6 +182,43 @@ OperatorEvents KeyParser::parse(
         const auto key = static_cast<char>(
             byte >= 'a' && byte <= 'z' ? byte - 'a' + 'A' : byte);
         switch (key) {
+        case 'T':
+            if(markPress(last_teach_key_[0],now,std::chrono::milliseconds{650}))
+                events.commands.push_back(OperatorEvent::Teach);
+            break;
+        case '\r':
+            if(markPress(last_teach_key_[1],now,std::chrono::milliseconds{650}))
+                events.commands.push_back(OperatorEvent::AddPoint);
+            break;
+        case '\n':
+            if(markPress(last_teach_key_[1],now,std::chrono::milliseconds{650}))
+                events.commands.push_back(OperatorEvent::AddPoint);
+            break;
+        case 'X':
+            if(markPress(last_teach_key_[2],now,std::chrono::milliseconds{650}))
+                events.commands.push_back(OperatorEvent::DeletePoint);
+            break;
+        case 'V':
+            if(markPress(last_teach_key_[3],now,std::chrono::milliseconds{650}))
+                events.commands.push_back(OperatorEvent::SaveClip);
+            break;
+        case 'Z':
+            if(markPress(last_teach_key_[4],now,std::chrono::milliseconds{650}))
+                events.commands.push_back(OperatorEvent::DiscardClip);
+            break;
+        case 'H': events.commands.push_back(OperatorEvent::Home); break;
+        case '4': events.commands.push_back(OperatorEvent::Script); break;
+        case '5': events.commands.push_back(OperatorEvent::Playback); break;
+        case '6': events.commands.push_back(OperatorEvent::Jog); break;
+        case 'W': events.commands.push_back(OperatorEvent::J0Plus); break;
+        case 'S': events.commands.push_back(OperatorEvent::J0Minus); break;
+        case 'E': events.commands.push_back(OperatorEvent::J1Minus); break;
+        case 'D': events.commands.push_back(OperatorEvent::J1Plus); break;
+        case 'R': events.commands.push_back(OperatorEvent::J2Plus); break;
+        case 'F': events.commands.push_back(OperatorEvent::J2Minus); break;
+        case '3':
+            events.commands.push_back(OperatorEvent::Position);
+            break;
         case '2':
             events.commands.push_back(OperatorEvent::Float);
             break;

@@ -35,6 +35,7 @@ class FloatController {
 public:
     explicit FloatController(const config::FloatSetup& setup) : setup_(setup) {}
     void reset() noexcept;
+    void disarmWalls() noexcept;
     [[nodiscard]] FloatCalculation calculate(
         const dynamics::JointVector& positions, const std::array<bool, 3>& stale,
         const std::array<bool, 3>& new_sample, double alpha, double kd,

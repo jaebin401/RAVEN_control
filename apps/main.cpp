@@ -83,6 +83,9 @@ int runController(MotorSession& motors, raven_control::logging::ControlLog* log,
             case Stage::Float:
                 motors.runFloat(plan.commands, now);
                 break;
+            case Stage::Position:
+                motors.runPosition(now);
+                break;
             case Stage::SafeDescent:
                 motors.sendDescent(now);
                 break;
@@ -141,15 +144,19 @@ int main(int argc, char** argv)
         auto limits = raven_control::safety::loadJointLimiters(options.limits);
         auto notice = startupNotice(options, config, limits);
         auto float_setup = raven_control::config::prepareFloat(options.main_config, config, limits);
+        auto position_setup = raven_control::config::preparePosition(options.main_config, config, limits, float_setup);
+        for (const auto& reason : position_setup.reasons)
+            notice += "POSITION 잠금: " + reason + "\n";
         std::unique_ptr<raven_control::logging::ControlLog> log;
-        if (float_setup.available()) {
+        if (float_setup.available() || position_setup.available()) {
             try {
-                log = std::make_unique<raven_control::logging::ControlLog>(float_setup.log_directory);
+                log = std::make_unique<raven_control::logging::ControlLog>(float_setup.available() ? float_setup.log_directory : position_setup.log_directory);
             } catch (const std::exception& error) {
                 float_setup.reasons.push_back(std::string("FLOAT 기록 시작 실패: ") + error.what());
+                position_setup.reasons.push_back(std::string("POSITION 기록 시작 실패: ") + error.what());
             }
         }
-        MotorSession motors(config, std::move(limits), Clock::now, &float_setup, log.get());
+        MotorSession motors(config, std::move(limits), Clock::now, &float_setup, log.get(), &position_setup);
         requireForegroundTerminal(STDIN_FILENO);
         InstanceLock lock(options.device);
         KeyboardInput keyboard(STDIN_FILENO);

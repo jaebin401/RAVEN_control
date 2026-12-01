@@ -211,6 +211,8 @@ const char* toString(MotorCommandResult result) noexcept
         return "safety fault is latched";
     case MotorCommandResult::CanWriteWouldBlock:
         return "can_write_would_block";
+    case MotorCommandResult::CanWriteRejected:
+        return "supervisor rejected CAN frame";
     case MotorCommandResult::CanWriteFailure:
         return "CAN write failure";
     case MotorCommandResult::HoldNotLatched:
@@ -501,7 +503,7 @@ bool MotorDriver::requestBusVoltages()
 bool MotorDriver::requestRunModes()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (enabled_ || control_policy_ != ControlPolicy::Float)
+    if (enabled_ || control_policy_ == ControlPolicy::Position)
         return false;
     bool sent = true;
     for (const auto& entry : channels_) {
@@ -627,6 +629,8 @@ MotorCommandResult MotorDriver::sendMitCommand(
             "Cannot limit invalid target on " + joint_name);
         return MotorCommandResult::InvalidCommand;
     }
+    if (control_policy_ == ControlPolicy::Supervised && *safe_target != target_position_rad)
+        return MotorCommandResult::TargetClamped;
     const double safe_joint_velocity =
         *safe_target == target_position_rad
         ? target_velocity_rad_s
@@ -654,8 +658,10 @@ MotorCommandResult MotorDriver::sendMitCommand(
     const auto sent = sendMitFrame(
         channel.motor.motor_id, motor_position, motor_velocity, kp, kd, motor_torque);
     if (sent != CanSendResult::Sent) {
-        if (control_policy_ == ControlPolicy::Float && sent == CanSendResult::WouldBlock)
+        if (control_policy_ != ControlPolicy::Position && sent == CanSendResult::WouldBlock)
             return MotorCommandResult::CanWriteWouldBlock;
+        if (control_policy_ == ControlPolicy::Supervised && sent == CanSendResult::Rejected)
+            return MotorCommandResult::CanWriteRejected;
         latchFaultUnlocked((sent == CanSendResult::Rejected ?
             "FLOAT transmission restriction rejected MIT on " : "CAN MIT command failed on ") + joint_name);
         return MotorCommandResult::CanWriteFailure;
@@ -1102,7 +1108,7 @@ void MotorDriver::processFrameUnlocked(const CanFrame& frame, Clock::time_point 
         return;
 
     Channel& channel = channels_.at(joint->second);
-    if (parameter == PARAM_RUN_MODE && control_policy_ == ControlPolicy::Float) {
+    if (parameter == PARAM_RUN_MODE && control_policy_ != ControlPolicy::Position) {
         if (!enabled_ && frame.data[2] == 0 && frame.data[3] == 0) {
             channel.feedback.run_mode = frame.data[4];
             channel.feedback.run_mode_received_at = now;
@@ -1113,7 +1119,7 @@ void MotorDriver::processFrameUnlocked(const CanFrame& frame, Clock::time_point 
         const double bus_voltage_v =
             unpackFloatLittleEndian(frame.data, 4);
         if (!std::isfinite(bus_voltage_v) || bus_voltage_v < 0.0) {
-            if (control_policy_ == ControlPolicy::Float)
+            if (control_policy_ != ControlPolicy::Position)
                 channel.feedback.bus_voltage_valid = false;
             return;
         }

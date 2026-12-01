@@ -30,7 +30,8 @@ public:
     void observeMotion(const FeedbackSet& feedback, Clock::time_point now, bool active);
     [[nodiscard]] bool onStand(const FeedbackSet& feedback, const config::FloatSetup& setup,
                                const dynamics::JointVector& ratios, Clock::time_point now,
-                               bool active) const;
+                               bool active, bool require_wall_clearance = true) const;
+    [[nodiscard]] bool motionStable(Clock::time_point now) const noexcept;
     [[nodiscard]] bool enableFeedbackReady(const FeedbackSet& feedback, const config::FloatSetup& setup,
                                            Clock::time_point now, Clock::time_point run_mode_after,
                                            Clock::time_point preparation_start) const;

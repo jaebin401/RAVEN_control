@@ -25,6 +25,12 @@ struct MotorSessionWireTest {
     {
         return motors.transport_.sendDetailed(frame);
     }
+    using PositionSend = MotorSession::PositionSend;
+    static PositionSend sendPosition(MotorSession& motors,
+        const std::array<control::PositionWirePermit, 3>& commands, Clock::time_point now)
+    {
+        return motors.sendPositionBatch(commands, {1, 1, 1}, now);
+    }
     static void enable(MotorSession& motors) { motors.transport_.beginEnable(); }
     static void permit(MotorSession& motors, FloatPhase phase,
                        const control::FloatCommands& commands)
@@ -149,6 +155,9 @@ struct MockCan final : hal::CanTransport {
     unsigned fail_type=0, fail_axis=0;
     CanSendResult fail_result = CanSendResult::WouldBlock;
     bool receive_error=false;
+    bool position_wire_test=false;
+    bool synthetic_torque=false;
+    JointVector measured_torque{};
 
     void push(CanFrame frame, Clock::duration age={})
     {
@@ -170,9 +179,11 @@ struct MockCan final : hal::CanTransport {
     void sample()
     {
         for (unsigned i=0;i<3;++i)
-            if (powered[i] && !quiet[i])
-                push(feedback(i,2,fault[i],sign[i]*ratio[i]*q[i]+zero[i],
-                              sign[i]*ratio[i]*v[i],temp[i]));
+            if (powered[i] && !quiet[i]) {
+                auto frame=feedback(i,2,fault[i],sign[i]*ratio[i]*q[i]+zero[i],sign[i]*ratio[i]*v[i],temp[i]);
+                if(synthetic_torque)put(frame,4,symmetric(measured_torque[i],17));
+                push(frame);
+            }
     }
     bool send(const CanFrame& frame) override { return sendDetailed(frame)==CanSendResult::Sent; }
     CanSendResult sendDetailed(const CanFrame& frame) override
@@ -183,7 +194,7 @@ struct MockCan final : hal::CanTransport {
         expect(kind==1 || kind==3 || kind==4 || kind==17,"forbidden frame reached fake wire");
         if (kind==3 || kind==4)
             expect(zeroBytes(frame),"Type 3/4 must be zero padded");
-        if (kind==1) {
+        if (kind==1 && !position_wire_test) {
             expect(word(frame,4)==0 && (word(frame,2)==32767 || word(frame,2)==32768)
                    && kd(frame)<=3 && std::abs(torque(frame)*ratio[id-1])<=config::float_absolute_torque_nm[id-1],
                    "unsafe wire MIT range");
@@ -242,23 +253,53 @@ struct MockCan final : hal::CanTransport {
     }
 };
 
+config::PositionSetup positionFixture(const config::FloatSetup& float_setup, bool enabled)
+{
+    config::PositionSetup result;
+    if (!enabled)
+        return result;
+    safety::StandGeometry geometry;
+    geometry.required_clearance_m = 0.035;
+    geometry.access_j1_rad = -30 * radians_per_degree;
+    geometry.boxes.push_back({{-0.18, 0, 0.0405}, {0.06, 0.08, 0.081}, 0});
+    geometry.links[0].push_back({{0,-0.027,0}, {-0.235,-0.027,0}, 0.050});
+    geometry.links[1].push_back({{0,-0.027,0.020}, {0.180,-0.027,0.040}, 0.070});
+    safety::StandKinematics kinematics{};
+    kinematics.parent_to_joint[0].translation = {0,0,0.0504};
+    kinematics.parent_to_joint[1].translation = {0,0.027,0.070};
+    kinematics.parent_to_joint[2].translation = {-0.225,-0.000025,-0.000075};
+    kinematics.axes = {{{0,0,-1}, {0,-1,0}, {0,-1,0}}};
+    result.stand.emplace(geometry, kinematics);
+    result.model = float_setup.model.get();
+    result.gravity_scale = 1;
+    result.limits.axes = {{{-.9, .9, .35, 40, 3.5, .6, 3.2},
+                           {-.9, .9, .35, 60, 3.5, 2.2, 5.5},
+                           {-.9, .9, .35, 30, 2.5, .8, 3.5}}};
+    return result;
+}
+
 std::ostream* comparison_trace = nullptr;
+bool comparison_supervised=false;
 
 struct Fixture {
     config::FloatSetup config = setup();
     logging::ControlLog log{config.log_directory};
     Clock::time_point now{2s};
     config::MotorRuntimeConfig motor_cfg;
+    config::PositionSetup position_setup;
     MotorSession session;
     MockCan* can;
     explicit Fixture(std::chrono::milliseconds delay={}, bool calibrated=false,
-                     bool use_log=true, logging::ControlLog* alternate_log=nullptr)
-        : motor_cfg(motors(calibrated)), session(motor_cfg,jointLimits(),[this]{return now;},
-            &config,use_log ? (alternate_log ? alternate_log : &log) : nullptr)
+                     bool use_log=true, logging::ControlLog* alternate_log=nullptr,
+                     bool supervised=false)
+        : motor_cfg(motors(calibrated)), position_setup(positionFixture(config, supervised || (comparison_supervised && !calibrated))),
+          session(motor_cfg,jointLimits(),[this]{return now;},
+            &config,use_log ? (alternate_log ? alternate_log : &log) : nullptr, &position_setup)
     {
         auto fake=std::make_unique<MockCan>(now);
         can=fake.get();
         can->delay=delay;
+        can->position_wire_test=supervised;
         for(unsigned i=0;i<3;++i) {
             can->sign[i]=motor_cfg.joints[i].position_sign;
             can->ratio[i]=motor_cfg.joints[i].joint_to_motor_ratio;
@@ -293,6 +334,7 @@ struct Fixture {
         case Stage::Off: session.runOff(plan,now); break;
         case Stage::Enabling: session.enableOrSendZero(plan.activate,now); break;
         case Stage::Float: session.runFloat(plan.commands,now); break;
+        case Stage::Position: session.runPosition(now); break;
         case Stage::SafeDescent: session.sendDescent(now); break;
         case Stage::Stopping: session.runStopping(plan,now); break;
         }
@@ -1281,6 +1323,72 @@ void testG2()
         (static_cast<std::uint32_t>(hal::encodeRs02Torque(torque(got)+0.5))<<8);
     expect(send(increase)==CanSendResult::Rejected,"cannot increase descent torque");
 }
+void testPositionStartupAndExit()
+{
+    Fixture f(0ms, false, true, nullptr, true);
+    FloatInputs request;
+    request.request_position = true;
+    f.tick(20ms, request);
+    for (unsigned i = 0; i < 80 && !f.view().float_prompt; ++i)
+        f.tick();
+    expect(f.view().float_prompt.has_value(), "position preparation needs an operator confirmation");
+    expect(f.can->count(3) == 0, "position does not power without confirmation");
+    f.confirm(500ms);
+    expect(f.phase() == FloatPhase::Enabling && f.can->count(3) == 3,
+           "position uses the zero-output enable handshake");
+    f.wait(2700ms);
+    expect(f.phase() == FloatPhase::Position &&
+           f.view().float_notice == "POSITION · HOLD", "position enters HOLD after all ramps");
+    expect(std::abs(f.can->kd_sent[2] - 2.5) <= 5.0 / 65535 &&
+           std::abs(f.can->torque_sent[1] - 1.49) < 0.002,
+           "position HOLD sends configured damping and gravity");
+    f.offRequest();
+    f.confirm();
+    f.wait(4200ms);
+    expect(f.phase() == FloatPhase::Off && f.view().stop_confirmed,
+           "stationary synthetic support test leads to OFF");
+}
+
+void testPositionWireBoundary()
+{
+    using Result = MotorSessionWireTest::PositionSend;
+    Fixture f(0ms, false, true, nullptr, true);
+    std::array<control::PositionWirePermit, 3> batch{};
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        const auto& axis = f.position_setup.limits.axes[i];
+        batch[i].expected = {0, 0, axis.kp_nm_rad, axis.kd_nm_s_rad, 0.1};
+        batch[i].fresh_q_rad = 0.0;
+        batch[i].stationary = true;
+    }
+
+    auto start = f.can->count(1);
+    expect(MotorSessionWireTest::sendPosition(f.session, batch, f.now) == Result::Stop &&
+           f.can->count(1) == start, "POSITION MIT requires a Run handshake");
+    f.startFloat();
+    start = f.can->count(1);
+    expect(MotorSessionWireTest::sendPosition(f.session, batch, f.now) == Result::Complete &&
+           f.can->count(1) == start+3, "authorized stationary POSITION reaches all axes");
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        const auto& frame = f.can->out[f.can->out.size()-3+i].frame;
+        expect((frame.id & 255U) == i+1 && word(frame,4) != 0,
+               "POSITION transmits actual Kp to the expected motor");
+    }
+
+    f.can->fail_type = 1;
+    f.can->fail_axis = 2;
+    start = f.can->count(1);
+    expect(MotorSessionWireTest::sendPosition(f.session, batch, f.now) == Result::Interrupted &&
+           f.can->count(1) == start+2, "partial write interrupts the batch before axis three");
+    expect(MotorSessionWireTest::sendPosition(f.session, batch, f.now) == Result::Interrupted &&
+           MotorSessionWireTest::sendPosition(f.session, batch, f.now) == Result::Stop,
+           "three blocked cycles require STOP");
+
+    start = f.can->count(1);
+    batch[2].expected.kd_nm_s_rad = 3.0;
+    expect(MotorSessionWireTest::sendPosition(f.session, batch, f.now) == Result::Descend &&
+           f.can->count(1) == start, "reject invalid HOLD Kd before any frame and require descent");
+}
+
 void testG3()
 {
     Fixture f;
@@ -1613,9 +1721,10 @@ void testRandom(std::uint32_t seed)
 
 int main(int argc, char** argv)
 {
-    if (argc==3 && (std::string_view{argv[1]}=="--trace" ||
+    if (argc==3 && (std::string_view{argv[1]}=="--trace-supervised" || std::string_view{argv[1]}=="--trace" ||
                     std::string_view{argv[1]}=="--trace-scenarios")) {
-        const bool named = std::string_view{argv[1]}=="--trace-scenarios";
+        comparison_supervised=std::string_view{argv[1]}=="--trace-supervised";
+        const bool named = comparison_supervised || std::string_view{argv[1]}=="--trace-scenarios";
         std::ofstream out(argv[2], std::ios::binary);
         if (!out)
             return 1;
@@ -1655,7 +1764,9 @@ int main(int argc, char** argv)
         {"P2-T1",testT1}, {"P2-T2/T3",testT2T3}, {"P2-N1",testN1}, {"P2-M1",testM1},
         {"P2-X1",testX1}, {"P2-X2",testX2}, {"P2-X3",testX3},
         {"P2-F3",testF3}, {"P2-E7",testE7}, {"P2-E7 wall",testE7Wall}, {"P2-E8",testE8}, {"P2-C3",testC3}, {"P2-L2",testL2},
-        {"P2-G1",testG1}, {"P2-G2",testG2}, {"P2-G3",testG3}, {"P2-L1",testL1}
+        {"P2-G1",testG1}, {"P2-G2",testG2}, {"P2-G3",testG3}, {"P2-L1",testL1},
+        {"P3-W1 batch",testPositionWireBoundary},
+        {"P3-E1 startup and supported exit",testPositionStartupAndExit}
     };
     bool failed=false;
     for(auto [id,test]:tests) {

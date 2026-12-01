@@ -234,7 +234,15 @@ add_library(
     STATIC
     src/input/keyboard_input.cpp
     src/config/raven_main_config.cpp
+    src/config/position_setup.cpp
     src/control/float_controller.cpp
+    src/control/position_controller.cpp
+    src/control/position_ramp.cpp
+    src/control/position_wire.cpp
+    src/control/joint_trajectory.cpp
+    src/safety/path_checker.cpp
+    src/sources/motion_source.cpp
+    src/safety/stand_guard.cpp
     src/safety/safety_supervisor.cpp
     src/logging/control_log.cpp
     src/runtime/float_mode.cpp
@@ -243,6 +251,12 @@ add_library(
     src/runtime/loop_clock.cpp
     src/runtime/mode_manager.cpp
     src/runtime/motor_session.cpp
+    src/teach/point_recorder.cpp
+    src/teach/clip_storage.cpp
+    src/runtime/teach_mode.cpp
+    src/runtime/position_motion.cpp
+    src/runtime/position_mode.cpp
+    src/runtime/position_session.cpp
     src/runtime/robot_state.cpp
     src/runtime/startup.cpp
     src/runtime/status_view.cpp
@@ -261,6 +275,69 @@ endif()
 # BUILD_TESTING이 켜지면 테스트를 정의한다. add_test는 CTest에서 실행할 명령을 등록한다.
 include(CTest)
 if(BUILD_TESTING)
+    # 모의 CAN 전용 설정 해석기만 simulation 기하를 허용한다.
+    get_target_property(RAVEN_RUNTIME_SOURCES raven_off_runtime SOURCES)
+    add_library(raven_sim_runtime STATIC ${RAVEN_RUNTIME_SOURCES})
+    target_link_libraries(raven_sim_runtime PUBLIC raven_hal)
+    target_compile_definitions(raven_sim_runtime PRIVATE RAVEN_ALLOW_SIMULATION_GEOMETRY=1
+        RAVEN_HAS_YAML_CPP=${RAVEN_HAS_YAML_CPP}
+        RAVEN_HAS_PINOCCHIO_DYNAMICS=$<BOOL:${RAVEN_ENABLE_PINOCCHIO_DYNAMICS}>)
+    if(RAVEN_ENABLE_PINOCCHIO_DYNAMICS)
+        target_link_libraries(raven_sim_runtime PUBLIC raven_pinocchio_dynamics)
+    endif()
+    raven_enable_warnings(raven_sim_runtime)
+    # 실기 해석기와 모의 전용 해석기의 simulation 잠금 경계를 각각 확인한다.
+    foreach(parser IN ITEMS production simulation)
+        add_executable(position_config_${parser}_test tests/position_config_test.cpp)
+        if(parser STREQUAL "simulation")
+            target_link_libraries(position_config_${parser}_test PRIVATE raven_sim_runtime)
+            target_compile_definitions(position_config_${parser}_test PRIVATE RAVEN_EXPECT_SIMULATION=1)
+        else()
+            target_link_libraries(position_config_${parser}_test PRIVATE raven_off_runtime)
+            target_compile_definitions(position_config_${parser}_test PRIVATE RAVEN_EXPECT_SIMULATION=0)
+        endif()
+        raven_enable_warnings(position_config_${parser}_test)
+        add_test(NAME position_config_${parser}_test COMMAND position_config_${parser}_test)
+    endforeach()
+    # 마지막 0명령·Restore 복구·새 확인·재진입의 경계 조합을 검사한다.
+    add_executable(p3_safety_edges_test tests/p3_safety_edges_test.cpp)
+    target_link_libraries(p3_safety_edges_test PRIVATE raven_off_runtime)
+    raven_enable_warnings(p3_safety_edges_test)
+    add_test(NAME p3_safety_edges_test COMMAND p3_safety_edges_test)
+    # 명세의 관성·중력·스케일 18조합으로 접촉과 받침 검사를 검증한다.
+    add_executable(p3_physics_test tests/p3_physics_test.cpp)
+    target_link_libraries(p3_physics_test PRIVATE raven_off_runtime)
+    raven_enable_warnings(p3_physics_test)
+    add_test(NAME p3_physics_test COMMAND p3_physics_test)
+    # 녹화 표본·저장 원자성·실패 주입과 공용 재생 경로를 검사한다.
+    add_executable(p4_teach_test tests/p4_teach_test.cpp)
+    target_link_libraries(p4_teach_test PRIVATE raven_off_runtime)
+    raven_enable_warnings(p4_teach_test)
+    add_test(NAME p4_teach_test COMMAND p4_teach_test)
+    # 공용 경로 검사와 실제 모의 CAN의 이동·제동·자동 홈을 검증한다.
+    add_executable(p3_motion_test tests/p3_motion_test.cpp)
+    target_link_libraries(p3_motion_test PRIVATE raven_off_runtime)
+    raven_enable_warnings(p3_motion_test)
+    add_test(NAME p3_motion_test COMMAND p3_motion_test)
+    # POSITION 인수인계의 열 가지 실행 오류를 모의 CAN으로 재현한다.
+    add_executable(p3_session_test tests/p3_session_test.cpp)
+    target_link_libraries(p3_session_test PRIVATE raven_off_runtime)
+    raven_enable_warnings(p3_session_test)
+    add_test(NAME p3_session_test COMMAND p3_session_test)
+    # POSITION의 게인, 목표 오차와 구동 토크 제한을 검사한다.
+    add_executable(position_controller_test tests/position_controller_test.cpp)
+    target_link_libraries(position_controller_test PRIVATE raven_off_runtime)
+    raven_enable_warnings(position_controller_test)
+    add_test(NAME position_controller_test COMMAND position_controller_test)
+
+    # 받침대 거리와 표본 사이의 경로 보장을 모의 기하로 확인한다.
+    add_executable(stand_guard_test tests/stand_guard_test.cpp)
+    target_link_libraries(stand_guard_test PRIVATE raven_off_runtime)
+    target_compile_definitions(stand_guard_test PRIVATE
+        RAVEN_TEST_PINOCCHIO=$<BOOL:${RAVEN_ENABLE_PINOCCHIO_DYNAMICS}>)
+    raven_enable_warnings(stand_guard_test)
+    add_test(NAME stand_guard_test COMMAND stand_guard_test "${RAVEN_URDF_PATH}")
+
     # P1은 모의 CAN으로 OFF 전환·정지와 입력을 검증한다.
     add_executable(p1_off_runtime_test tests/p1_off_runtime_test.cpp)
     target_link_libraries(p1_off_runtime_test PRIVATE raven_off_runtime)
@@ -288,8 +365,22 @@ if(BUILD_TESTING)
             "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/p2_trace_compare.py"
             $<TARGET_FILE:p2_float_test>)
         set_tests_properties(p2_structure_equivalence_test PROPERTIES TIMEOUT 30)
+        # POSITION을 푼 정책에서도 FLOAT의 실제 바이트·전환이 같은지 확인한다.
+        add_test(NAME p34_policy_equivalence_test COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/p34_trace_compare.py" $<TARGET_FILE:p2_float_test>)
+        set_tests_properties(p34_policy_equivalence_test PROPERTIES TIMEOUT 30 ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
     endif()
     if(Python3_Interpreter_FOUND AND RAVEN_HAS_YAML_CPP)
+        # 실기와 같은 main 조립을 POSITION·Teach 전용 모의 CAN과 PTY에서 검사한다.
+        add_executable(p34_cli_test_app apps/main.cpp tests/p34_mock_can_interface.cpp)
+        target_link_libraries(p34_cli_test_app PRIVATE raven_sim_runtime)
+        raven_enable_warnings(p34_cli_test_app)
+        add_test(NAME p34_cli_test COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/p34_cli_test.py" $<TARGET_FILE:p34_cli_test_app>
+            "${CMAKE_CURRENT_SOURCE_DIR}/config/joint_limits.example.yaml"
+            "${CMAKE_CURRENT_SOURCE_DIR}/config/motor_config.example.yaml")
+        set_tests_properties(p34_cli_test PROPERTIES TIMEOUT 100 ENVIRONMENT
+            "PYTHONDONTWRITEBYTECODE=1;RAVEN_P34_PINOCCHIO=$<BOOL:${RAVEN_ENABLE_PINOCCHIO_DYNAMICS}>;RAVEN_P34_URDF=${RAVEN_URDF_PATH};RAVEN_P34_DEMO=${CMAKE_CURRENT_SOURCE_DIR}/config/demos/exhibit_showcase.yaml")
         add_executable(p1_cli_test_app apps/main.cpp tests/p1_mock_can_interface.cpp)
         target_link_libraries(p1_cli_test_app PRIVATE raven_off_runtime)
         raven_enable_warnings(p1_cli_test_app)

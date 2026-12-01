@@ -70,8 +70,12 @@ void MotorSession::OffTransport::beginEnable() noexcept
 {
     enabled_sent_ = {};
     last_torque_ = {};
+    last_position_ = {};
+    last_position_requested_ = {};
     authorizing_enable_ = true;
     rejected_active_ = false;
+    position_frame_rejected_ = false;
+    position_limits_ = nullptr;
     allow_run_mode_ = false;
 }
 
@@ -81,12 +85,25 @@ void MotorSession::OffTransport::permitMit(
     authorizing_enable_ = false;
     wire_phase_ = phase;
     permitted_ = commands;
+    position_limits_ = nullptr;
+}
+
+void MotorSession::OffTransport::permitPosition(
+    const std::array<control::PositionWirePermit, 3>& commands,
+    const control::PositionLimits& limits) noexcept
+{
+    authorizing_enable_ = false;
+    wire_phase_ = FloatPhase::Off;
+    permitted_position_ = commands;
+    position_limits_ = &limits;
+    position_frame_rejected_ = false;
 }
 
 void MotorSession::OffTransport::disable() noexcept
 {
     enabled_sent_ = {};
     wire_phase_ = FloatPhase::Off;
+    position_limits_ = nullptr;
     authorizing_enable_ = false;
     allow_run_mode_ = false;
 }
@@ -151,6 +168,24 @@ hal::CanSendResult MotorSession::OffTransport::sendDetailed(const hal::CanFrame&
     if (type != 1 || authorizing_enable_ ||
         !std::all_of(enabled_sent_.begin(), enabled_sent_.end(), [](bool sent) { return sent; }))
         return reject();
+    if (position_limits_) {
+        if (position_frame_rejected_ || axis->ratio != 1.0)
+            return Result::Rejected;
+        const auto actual = control::validatePositionFrame(frame,
+            {axis->id, axis->sign, axis->zero}, position_limits_->axes[i], permitted_position_[i]);
+        if (!actual) {
+            position_frame_rejected_ = true;
+            return Result::Rejected;
+        }
+        const auto result = transport_->sendDetailed(frame);
+        if (result == Result::Sent) {
+            last_torque_[i] = actual->feedforward_nm;
+            last_kd_[i] = actual->kd_nm_s_rad;
+            last_position_[i] = actual;
+            last_position_requested_[i] = permitted_position_[i].expected;
+        }
+        return result;
+    }
     const double position_range = 720.0 * radians_per_degree;
     const auto word = [&](int index) {
         return (static_cast<unsigned>(frame.data[index]) << 8) | frame.data[index+1];
@@ -201,6 +236,8 @@ hal::CanSendResult MotorSession::OffTransport::sendDetailed(const hal::CanFrame&
     if (result == Result::Sent) {
         last_torque_[i] = torque;
         last_kd_[i] = kd;
+        last_position_[i].reset();
+        last_position_requested_[i].reset();
     }
     return result;
 }
@@ -217,19 +254,40 @@ hal::CanReceiveResult MotorSession::OffTransport::receive(
 
 MotorSession::MotorSession(const config::MotorRuntimeConfig& config,
                            safety::JointLimiterMap limits, hal::MotorDriver::Now now,
-                           const config::FloatSetup* setup, logging::ControlLog* log)
+                           const config::FloatSetup* setup, logging::ControlLog* log,
+                           const config::PositionSetup* position_setup)
     : limits_(std::move(limits)),
       feedback_timeout_(config.feedback_timeout),
       position_request_period_(config.position_request_period),
       transport_(config, limits_, now),
       driver_(transport_, motorMap(config), limits_, 0xFD, feedback_timeout_, now,
               hal::MotorDriver::PowerFrameFormat::Rs02ZeroPadded,
-              setup && setup->available() ? hal::MotorDriver::ControlPolicy::Float
-                                          : hal::MotorDriver::ControlPolicy::Position),
-      now_(std::move(now)), control_period_(config.control_period), setup_(setup), log_(log)
+              position_setup && position_setup->available() && log && log->healthy()
+                  ? hal::MotorDriver::ControlPolicy::Supervised
+                  : setup && setup->available() ? hal::MotorDriver::ControlPolicy::Float
+                                               : hal::MotorDriver::ControlPolicy::Position),
+      now_(std::move(now)), control_period_(config.control_period), setup_(setup), log_(log),
+      position_setup_(position_setup && position_setup->available() && log && log->healthy()
+                          ? position_setup : nullptr)
 {
+    if (position_setup_) {
+        modes_.path_checker_=std::make_unique<safety::PathChecker>(*position_setup_,position_setup_->identity);
+        if(position_setup_->teach_enabled && !position_setup_->log_directory.empty()) {
+            try {
+                modes_.clip_storage_=std::make_unique<teach::ClipStorage>(*position_setup_,position_setup_->log_directory+"/teach");
+                modes_.teach_epoch_offset_ns_=std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count()-
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(now_().time_since_epoch()).count();
+            } catch(const std::exception&) {modes_.teach_notice_="Teach 저장 경로 준비 실패 · T 잠금";}
+        }
+        position_protection_.voltage_warning_v = position_setup_->voltage_warning_v;
+        position_protection_.temperature_warning_c = position_setup_->temperature_warning_c;
+        position_protection_.overspeed_rad_s = position_setup_->overspeed_rad_s;
+    }
     if (setup_ && setup_->available())
         controller_.emplace(*setup_);
+    else if (position_setup_)
+        controller_.emplace(position_protection_);
 }
 
 void MotorSession::start(
@@ -297,7 +355,7 @@ void MotorSession::requestTelemetry(Clock::time_point now)
 {
     if (now >= next_position_request_) {
         position_request_failed_ = !driver_.requestMechanicalPositions();
-        next_position_request_ = now + position_request_period_;
+        next_position_request_ = now + (modes_.recorder_.recording() ? std::chrono::milliseconds{20} : position_request_period_);
     }
     if (now >= next_voltage_request_) {
         voltage_request_failed_ = !driver_.requestBusVoltages();
@@ -343,7 +401,7 @@ void MotorSession::applyOffRequests(const OffRequests& requests, Clock::time_poi
         if (reset_requested_ && now >= transport_.nextScheduledStop()) {
             reset_requested_ = false;
             reset_result_ = driver_.beginFaultReset();
-            next_position_request_ = now + position_request_period_;
+            next_position_request_ = now + (modes_.recorder_.recording() ? std::chrono::milliseconds{20} : position_request_period_);
         }
     }
 
@@ -376,6 +434,23 @@ RobotState MotorSession::state(Clock::time_point now) const
             snapshot.float_notice += reason;
         }
     }
+    snapshot.position_active=modes_.phase_==FloatPhase::Position;
+    snapshot.position_locked=modes_.position_locked_hold_;
+    snapshot.position_checking=bool(modes_.path_request_);
+    if(modes_.joint_jog_.active() || modes_.position_jog_queue_size_ ||
+        (modes_.path_request_ && modes_.path_request_->kind==safety::PathKind::Jog)) {
+        auto goal=modes_.position_jog_queue_size_ ? modes_.position_jog_queue_[modes_.position_jog_queue_size_-1].legs[0].goal : modes_.position_jog_goal_;
+        if(modes_.path_request_ && modes_.path_request_->kind==safety::PathKind::Jog)goal=modes_.path_request_->points[0];
+        snapshot.jog_remaining_rad=std::abs(goal[modes_.position_jog_axis_]-modes_.position_target_[modes_.position_jog_axis_]);
+    }
+    snapshot.position_step=static_cast<unsigned>(modes_.position_ramp_.phase());
+    snapshot.position_pending=modes_.position_pending_;
+    snapshot.position_segment=modes_.motion_source_.segment();
+    snapshot.position_remaining=modes_.motion_source_.remaining();
+    snapshot.teach_notice=modes_.teach_notice_;
+    snapshot.teach_points=modes_.recorder_.clip().count;
+    snapshot.teach_recording=modes_.recorder_.recording();
+    snapshot.teach_path=modes_.teach_saved_path_.data();
     snapshot.log_lost = log_ ? log_->lost() : 0;
     snapshot.log_failed = log_ && !log_->healthy();
     snapshot.exit_requested = modes_.float_exit_;

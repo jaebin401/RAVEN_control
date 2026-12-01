@@ -46,6 +46,7 @@ private:
     bool english_notice_shown_ = false;
     std::optional<Clock::time_point> last_confirm_;
     std::optional<Clock::time_point> last_reset_key_;
+    std::array<std::optional<Clock::time_point>,5> last_teach_key_{};
 };
 
 class KeyboardInput {

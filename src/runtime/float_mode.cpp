@@ -48,6 +48,17 @@ bool ModeManager::supported(const MotorSession& motors,
 bool ModeManager::safeEnable(const MotorSession& motors,
                              const safety::FeedbackSet& feedback, Clock::time_point now) const
 {
+    if (position_preparing_) {
+        const auto& setup = motors.position_protection_;
+        return !motors.driver_.faultLatched() && motors.driver_.stopConfirmed() &&
+            motors.run_mode_requested_ && motors.log_ && motors.log_->healthy() &&
+            motors.safety_.onStand(feedback, setup, motors.feedbackRatios(), now, false, false) &&
+            motors.safety_.enableFeedbackReady(feedback, setup, now, motors.run_mode_after_, phase_start_) &&
+            std::all_of(feedback.begin(), feedback.end(), [&](const auto& sample) {
+                const auto& axis = motors.position_setup_->limits.axes[&sample - feedback.data()];
+                return sample.position_rad >= axis.soft_min_rad && sample.position_rad <= axis.soft_max_rad;
+            });
+    }
     return !motors.driver_.faultLatched() && motors.driver_.stopConfirmed() &&
         motors.run_mode_requested_ && motors.log_ && motors.log_->healthy() &&
         supported(motors, feedback, now, false) &&
@@ -80,16 +91,20 @@ void ModeManager::armFloatPrompt(std::uint64_t id, Clock::time_point shown) noex
         float_prompt_->displayed_at = shown;
 }
 
-void ModeManager::startPreparation(MotorSession& motors, Clock::time_point now)
+void ModeManager::startPreparation(MotorSession& motors, Clock::time_point now, bool position)
 {
-    if (!motors.controller_ || !motors.log_ || !motors.log_->healthy()) {
-        float_notice_ = "FLOAT 잠금: 설정 또는 기록을 확인하세요.";
+    const bool available = position ? motors.position_setup_ != nullptr :
+        motors.setup_ && motors.setup_->available();
+    if (!available || !motors.controller_ || !motors.log_ || !motors.log_->healthy()) {
+        float_notice_ = position ? "POSITION 잠금: 설정 또는 기록을 확인하세요." :
+                                   "FLOAT 잠금: 설정 또는 기록을 확인하세요.";
         return;
     }
     if (motors.driver_.faultLatched() || motors.reset_result_ == hal::FaultResetResult::Pending) {
         float_notice_ = "FLOAT 잠금: 먼저 프로그램 fault를 확인하세요.";
         return;
     }
+    position_preparing_ = position;
     enter(FloatPhase::Preparing, now, "정지 응답과 0 자세·전압·실행 모드를 확인 중입니다.");
     motors.resetRunModeRequests(now);
     motors.safety_.clearMotion();
@@ -100,6 +115,7 @@ void ModeManager::startPreparation(MotorSession& motors, Clock::time_point now)
 void ModeManager::cancelPreparation(MotorSession& motors, const char* notice)
 {
     motors.transport_.disable();
+    position_preparing_ = false;
     enter(FloatPhase::Off, motors.now_(), notice);
 }
 
@@ -133,7 +149,8 @@ void ModeManager::beforePoll(MotorSession& motors, Clock::time_point now)
 {
     motors.loop_delay_ = now-motors.last_cycle_;
     motors.last_cycle_ = now;
-    if (!powersMayBeOn())
+    if (!powersMayBeOn() || phase_ == FloatPhase::Position ||
+        (phase_ == FloatPhase::Enabling && position_preparing_))
         return;
     if (motors.loop_delay_ >= 250ms && motors.floated_)
         enterDescent(motors, now, "루프 지연: 댐핑 하강 중입니다.");
@@ -164,6 +181,7 @@ void ModeManager::onSendBlocked(MotorSession& motors, Clock::time_point now)
 
 void ModeManager::markStopping(Clock::time_point now, const char* reason, bool emergency)
 {
+    position_preparing_ = false;
     enter(FloatPhase::Stopping, now, reason);
     disconnected_at_.reset();
     if (float_exit_ || emergency)
@@ -186,7 +204,9 @@ CyclePlan ModeManager::planPowered(
     MotorSession& motors, const FloatInputs& input, const safety::FeedbackSet& feedback,
     Clock::time_point now)
 {
-    const auto safety = motors.safety_.inspect(feedback, *motors.setup_, motors.feedback_timeout_, motors.loop_delay_, now);
+    const auto& protection = phase_ == FloatPhase::Descent && motors.position_setup_
+        ? motors.position_protection_ : *motors.setup_;
+    const auto safety = motors.safety_.inspect(feedback, protection, motors.feedback_timeout_, motors.loop_delay_, now);
     if (motors.transport_.rejectedWhilePowered()) {
         return stopping("송신 제한 거부: 팔 낙하 위험. 물리 E-Stop을 누르세요.", true);
     }
@@ -227,7 +247,8 @@ CyclePlan ModeManager::planPowered(
     else if (safety.descent)
         enterDescent(motors, now, "피드백 유실·하드 리밋·과속: 댐핑 하강 중입니다.");
 
-    const bool supported = this->supported(motors, feedback, now, true);
+    const bool supported = phase_ == FloatPhase::Descent && motors.position_setup_ ? false :
+        this->supported(motors, feedback, now, true);
     if (phase_ != FloatPhase::Descent && !input.disconnected) {
         const bool moved = motors.safety_.movedFrom(positions_, start_positions_);
         const bool startup_pose_valid = motors.safety_.initialPoseValid(positions_, *motors.setup_);
@@ -390,12 +411,15 @@ CyclePlan ModeManager::planFloatTorque(
     return plan;
 }
 
-CyclePlan ModeManager::planFloat(MotorSession& motors, const FloatInputs& input, Clock::time_point now)
+CyclePlan ModeManager::planFloat(MotorSession& motors, const FloatInputs& requested, Clock::time_point now)
 {
+    auto input=requested;
+    updateTeach(motors,input,now);
     CyclePlan plan;
     if (phase_ == FloatPhase::Off) {
-        if (input.request_float && !input.stop && !input.quit && !input.disconnected && !input.term)
-            startPreparation(motors, now);
+        if ((input.request_float || input.request_position) && !input.stop && !input.quit &&
+            !input.disconnected && !input.term)
+            startPreparation(motors, now, input.request_position);
         if (phase_ == FloatPhase::Off) {
             plan.float_owned = false;
             return plan;
@@ -451,6 +475,11 @@ CyclePlan ModeManager::planFloat(MotorSession& motors, const FloatInputs& input,
         plan.off = OffRequests{input.stop, false, false};
         return plan;
     }
+    if (phase_ == FloatPhase::Position || (phase_ == FloatPhase::Enabling && position_preparing_) ||
+        (input.request_position && motors.position_setup_ &&
+         (phase_ == FloatPhase::Float || phase_ == FloatPhase::Damped)) ||
+        (float_prompt_ && float_prompt_->kind == FloatPromptKind::PositionEntry))
+        return planPosition(motors, input, cycle_feedback_, now);
     return planPowered(motors, input, cycle_feedback_, now);
 }
 
