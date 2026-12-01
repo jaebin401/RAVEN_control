@@ -21,7 +21,10 @@ struct JointMitCommand {
 
 struct MitCommandPipelineResult {
     GravityFeedforwardResult gravity;
+    // Actual transmitted torque in joint N·m, including RS02 quantization.
+    // Only entries marked in transmitted are valid for this cycle.
     dynamics::JointVector final_feedforward_torque_nm{};
+    std::array<bool, dynamics::RAVEN_JOINT_COUNT> transmitted{};
     std::array<hal::MotorCommandResult, dynamics::RAVEN_JOINT_COUNT>
         motor_results{};
     bool all_sent = false;
@@ -70,6 +73,12 @@ public:
         std::chrono::steady_clock::time_point now);
 
 private:
+    [[nodiscard]] bool prepareFeedforward(
+        const Commands& commands,
+        std::chrono::steady_clock::time_point now,
+        MitCommandPipelineResult& result,
+        dynamics::JointVector& requested_feedforward_torque_nm);
+
     hal::MotorDriver& driver_;
     GravityFeedforwardController gravity_;
     config::MotorRuntimeConfig config_;

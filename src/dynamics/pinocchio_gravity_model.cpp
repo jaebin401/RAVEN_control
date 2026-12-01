@@ -7,6 +7,7 @@
 
 #include <Eigen/Core>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
@@ -182,6 +183,75 @@ JointVector PinocchioGravityModel::compute(
     const JointVector& joint_positions_rad) const
 {
     return impl_->compute(joint_positions_rad);
+}
+
+JointVector PinocchioGravityModel::conservativeTorqueBounds(
+    const JointVector& lower, const JointVector& upper) const
+{
+    const auto& model = impl_->loaded_.model;
+    if (model.njoints != 4)
+        throw std::invalid_argument("Only a fixed-base three-revolute serial chain is certified");
+
+    JointVector derivative_bound{};
+    for (std::size_t axis = 0; axis < lower.size(); ++axis) {
+        const auto j = static_cast<pinocchio::JointIndex>(axis + 1);
+        const auto name = model.joints[j].shortname();
+        if (model.parents[j] != j-1 || model.names[j] != impl_->joint_names_[axis] ||
+            (name != "JointModelRX" && name != "JointModelRY" &&
+             name != "JointModelRZ" && name != "JointModelRevoluteUnaligned"))
+            throw std::invalid_argument("URDF joint order or revolute serial chain mismatch");
+
+        // In a serial revolute chain each link point is a sum of rotated
+        // translations. A first or mixed second angle derivative of each
+        // product of rotations has operator norm <= 1.
+        double reach = 0;
+        for (auto link = j; link < 4; ++link) {
+            if (link != j)
+                reach += model.jointPlacements[link].translation().norm();
+            const auto& inertia = model.inertias[link];
+            const double mass = inertia.mass();
+            if (!(mass >= 0 && std::isfinite(mass)))
+                throw std::invalid_argument("URDF mass must be finite and nonnegative");
+            derivative_bound[axis] += model.gravity.linear().norm() * mass *
+                (reach + inertia.lever().norm());
+        }
+    }
+    std::array<unsigned, 3> cells{};
+    JointVector step{};
+    std::size_t points = 1;
+    double max_radius = 0;
+    for (std::size_t i = 0; i < step.size(); ++i) {
+        const double width = upper[i] - lower[i];
+        if (!(width > 0 && width <= 26))
+            throw std::invalid_argument("Gravity verification interval out of range");
+        cells[i] = static_cast<unsigned>(std::ceil(width / 0.03));
+        step[i] = width / cells[i];
+        points *= cells[i];
+        max_radius += step[i] * 0.5;
+    }
+    // Cover both measured RAVEN limit sets without coarsening the grid.
+    constexpr std::size_t sample_budget = 10'000'000;
+    if (points > sample_budget)
+        throw std::invalid_argument("Gravity sample grid exceeds safety budget");
+
+    JointVector bounds{};
+    for (unsigned i = 0; i < cells[0]; ++i) {
+        for (unsigned j = 0; j < cells[1]; ++j) {
+            for (unsigned k = 0; k < cells[2]; ++k) {
+                const auto torque = compute({lower[0] + (i+0.5)*step[0],
+                                             lower[1] + (j+0.5)*step[1],
+                                             lower[2] + (k+0.5)*step[2]});
+                for (std::size_t axis = 0; axis < bounds.size(); ++axis) {
+                    if (!std::isfinite(torque[axis]) || !std::isfinite(derivative_bound[axis]))
+                        throw std::invalid_argument("Nonfinite gravity bound");
+                    bounds[axis] = std::max(bounds[axis], std::abs(torque[axis]));
+                }
+            }
+        }
+    }
+    for (std::size_t axis = 0; axis < bounds.size(); ++axis)
+        bounds[axis] += derivative_bound[axis] * max_radius + 1e-9;
+    return bounds;
 }
 
 const std::string& PinocchioGravityModel::urdfPath() const noexcept

@@ -227,10 +227,91 @@ raven_copy_runtime_config(
     motor_config.example.yaml
 )
 
+# 통합 제어기 P1의 OFF 상태·키보드·정지 처리를 묶는다.
+# 실제 SocketCAN 없이 macOS에서도 이 라이브러리를 시험할 수 있다.
+add_library(
+    raven_off_runtime
+    STATIC
+    src/input/keyboard_input.cpp
+    src/config/raven_main_config.cpp
+    src/control/float_controller.cpp
+    src/safety/safety_supervisor.cpp
+    src/logging/control_log.cpp
+    src/runtime/float_mode.cpp
+    src/runtime/float_session.cpp
+    src/runtime/instance_lock.cpp
+    src/runtime/loop_clock.cpp
+    src/runtime/mode_manager.cpp
+    src/runtime/motor_session.cpp
+    src/runtime/robot_state.cpp
+    src/runtime/startup.cpp
+    src/runtime/status_view.cpp
+)
+target_link_libraries(raven_off_runtime PUBLIC raven_hal)
+raven_enable_warnings(raven_off_runtime)
+# FLOAT 구성은 Pinocchio 모델을 선택해 시작 전에 검증한다.
+target_compile_definitions(raven_off_runtime PRIVATE
+    RAVEN_HAS_YAML_CPP=${RAVEN_HAS_YAML_CPP}
+    RAVEN_HAS_PINOCCHIO_DYNAMICS=$<BOOL:${RAVEN_ENABLE_PINOCCHIO_DYNAMICS}>)
+if(RAVEN_ENABLE_PINOCCHIO_DYNAMICS)
+    target_link_libraries(raven_off_runtime PUBLIC raven_pinocchio_dynamics)
+endif()
+
 # CTest 자동 테스트
 # BUILD_TESTING이 켜지면 테스트를 정의한다. add_test는 CTest에서 실행할 명령을 등록한다.
 include(CTest)
 if(BUILD_TESTING)
+    # P1은 모의 CAN으로 OFF 전환·정지와 입력을 검증한다.
+    add_executable(p1_off_runtime_test tests/p1_off_runtime_test.cpp)
+    target_link_libraries(p1_off_runtime_test PRIVATE raven_off_runtime)
+    raven_enable_warnings(p1_off_runtime_test)
+    add_test(NAME p1_off_runtime_test COMMAND p1_off_runtime_test)
+
+    # 모의 CAN과 가짜 시간으로 FLOAT 전환·한계·정지를 검증한다.
+    add_executable(p2_float_test tests/p2_float_test.cpp)
+    target_link_libraries(p2_float_test PRIVATE raven_off_runtime)
+    raven_enable_warnings(p2_float_test)
+    add_test(NAME p2_float_test COMMAND p2_float_test)
+    set_tests_properties(p2_float_test PROPERTIES ENVIRONMENT
+        "RAVEN_FLOAT_EXAMPLE=${CMAKE_CURRENT_SOURCE_DIR}/config/raven_main.example.yaml")
+
+    if(RAVEN_ENABLE_PINOCCHIO_DYNAMICS)
+        set_property(TEST p2_float_test APPEND PROPERTY ENVIRONMENT
+            "RAVEN_P2_TEST_URDF=${RAVEN_URDF_PATH}")
+    endif()
+
+    # 같은 main을 모의 장치에 연결해 실제 터미널과 시그널을 시험한다.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    # P2 구조 분리 전후 모의 CAN·상태·안내가 같은지 비교한다.
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME p2_structure_equivalence_test COMMAND
+            "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/p2_trace_compare.py"
+            $<TARGET_FILE:p2_float_test>)
+        set_tests_properties(p2_structure_equivalence_test PROPERTIES TIMEOUT 30)
+    endif()
+    if(Python3_Interpreter_FOUND AND RAVEN_HAS_YAML_CPP)
+        add_executable(p1_cli_test_app apps/main.cpp tests/p1_mock_can_interface.cpp)
+        target_link_libraries(p1_cli_test_app PRIVATE raven_off_runtime)
+        raven_enable_warnings(p1_cli_test_app)
+        add_test(
+            NAME p1_cli_test
+            COMMAND
+                "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/p1_cli_test.py"
+                $<TARGET_FILE:p1_cli_test_app>
+                "${CMAKE_CURRENT_SOURCE_DIR}/config/joint_limits.example.yaml"
+                "${CMAKE_CURRENT_SOURCE_DIR}/config/motor_config.example.yaml"
+        )
+        set_tests_properties(p1_cli_test PROPERTIES TIMEOUT 30)
+        # 실제 main의 FLOAT 확인·켜기·안전 종료를 모의 CAN으로 시험한다.
+        add_test(NAME p2_cli_test COMMAND
+            "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/p1_cli_test.py"
+            $<TARGET_FILE:p1_cli_test_app>
+            "${CMAKE_CURRENT_SOURCE_DIR}/config/joint_limits.example.yaml"
+            "${CMAKE_CURRENT_SOURCE_DIR}/config/motor_config.example.yaml")
+        set_tests_properties(p2_cli_test PROPERTIES TIMEOUT 30 ENVIRONMENT
+            "RAVEN_RUN_P2_ONLY=1;RAVEN_P2_PINOCCHIO=$<BOOL:${RAVEN_ENABLE_PINOCCHIO_DYNAMICS}>;RAVEN_P2_EXAMPLE=${CMAKE_CURRENT_SOURCE_DIR}/config/raven_main.example.yaml;RAVEN_P2_URDF=${RAVEN_URDF_PATH}")
+    endif()
+
     add_executable(
         joint_limiter_test
         tests/joint_limiter_test.cpp
@@ -390,6 +471,12 @@ endif()
 # SocketCAN 구현을 앞에서 선언한 raven_hal에 추가한다.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(raven_hal PRIVATE src/hal/can_interface.cpp)
+
+    # 실제 SocketCAN을 사용하는 OFF 전용 통합 제어기. Pinocchio 없이도 빌드한다.
+    # P2부터 조건을 확인한 뒤 FLOAT을 열고, Pinocchio 없이 빌드한 경우 OFF만 제공한다.
+    add_executable(raven_main apps/main.cpp)
+    target_link_libraries(raven_main PRIVATE raven_off_runtime)
+    raven_enable_warnings(raven_main)
 
     # ROS 2 브리지는 옵션과 필요한 패키지가 있으면 앱 실행파일 1개를 추가한다.
     # Pinocchio 옵션과는 독립이다.

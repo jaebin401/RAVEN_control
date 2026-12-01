@@ -20,6 +20,21 @@ constexpr std::uint8_t COMM_STOP = 4;
 constexpr std::uint8_t COMM_READ_PARAMETER = 17;
 constexpr std::uint16_t PARAM_MECHANICAL_POSITION = 0x7019;
 constexpr std::uint16_t PARAM_BUS_VOLTAGE = 0x701C;
+constexpr std::uint16_t PARAM_RUN_MODE = 0x7005;
+
+constexpr std::uint8_t MODE_RESET = 0;
+constexpr std::uint8_t MODE_RUN = 2;
+constexpr std::chrono::milliseconds RUN_CONFIRMATION_TIMEOUT{200};
+constexpr std::chrono::milliseconds FAULT_RESET_TIMEOUT{1000};
+constexpr std::size_t MAX_QUEUED_FRAMES = 256;
+
+bool fresh(
+    MotorDriver::Clock::time_point received_at,
+    MotorDriver::Clock::time_point now,
+    std::chrono::milliseconds timeout) noexcept
+{
+    return received_at <= now && now - received_at <= timeout;
+}
 
 constexpr double PI = 3.14159265358979323846;
 constexpr double POSITION_SCALE_RAD = 4.0 * PI;
@@ -194,8 +209,14 @@ const char* toString(MotorCommandResult result) noexcept
         return "hard-limit violation";
     case MotorCommandResult::FaultLatched:
         return "safety fault is latched";
+    case MotorCommandResult::CanWriteWouldBlock:
+        return "can_write_would_block";
     case MotorCommandResult::CanWriteFailure:
         return "CAN write failure";
+    case MotorCommandResult::HoldNotLatched:
+        return "feedback hold is not latched";
+    case MotorCommandResult::NotAttempted:
+        return "MIT send was not attempted";
     }
     return "unknown result";
 }
@@ -205,11 +226,19 @@ MotorDriver::MotorDriver(
     std::vector<JointMotorConfig> motor_map,
     safety::JointLimiterMap joint_limiters,
     std::uint8_t host_id,
-    std::chrono::milliseconds feedback_timeout)
+    std::chrono::milliseconds feedback_timeout,
+    Now now,
+    PowerFrameFormat power_format,
+    ControlPolicy control_policy)
     : transport_(transport),
       host_id_(host_id),
-      feedback_timeout_(feedback_timeout)
+      power_format_(power_format),
+      control_policy_(control_policy),
+      feedback_timeout_(feedback_timeout),
+      now_(std::move(now))
 {
+    if (!now_)
+        throw std::invalid_argument("A monotonic clock is required");
     if (motor_map.empty())
         throw std::invalid_argument("Motor map must not be empty");
     if (feedback_timeout_.count() <= 0) {
@@ -274,7 +303,8 @@ MotorDriver::MotorDriver(
                 std::move(motor),
                 std::move(limiter->second),
                 MotorFeedback{},
-                LastMitCommand{}});
+                LastMitCommand{},
+                std::nullopt});
         motor_to_joint_.emplace(motor_id, joint_name);
     }
 }
@@ -284,44 +314,47 @@ MotorCommandResult MotorDriver::enableAll()
     std::lock_guard<std::mutex> lock(mutex_);
     if (fault_latched_)
         return MotorCommandResult::FaultLatched;
+    if (enabled_)
+        return MotorCommandResult::InvalidCommand;
 
-    const auto now = std::chrono::steady_clock::now();
+    // Inspect newer OFF positions, then discard old Type 2 observations
+    // before opening a new Run confirmation window.
+    if (!clearQueuedFramesUnlocked(control_policy_ == ControlPolicy::Position)) {
+        latchFaultUnlocked(
+            "Cannot establish a clean receive boundary before enable");
+        return MotorCommandResult::FaultLatched;
+    }
+
+    const auto now = now_();
+    for (const auto& entry : channels_) {
+        if (entry.second.feedback.hard_limit_violation)
+            return MotorCommandResult::HardLimitViolation;
+    }
     for (const auto& entry : channels_) {
         const Channel& channel = entry.second;
         if (!channel.limiter.isConfirmed())
             return MotorCommandResult::UnconfirmedLimits;
-        if (!channel.feedback.valid)
-            return MotorCommandResult::InvalidFeedback;
-        if (channel.feedback.source !=
-            MotorFeedbackSource::MechanicalPosition) {
+        if (!channel.feedback.valid ||
+            channel.feedback.source != MotorFeedbackSource::MechanicalPosition) {
             return MotorCommandResult::InvalidFeedback;
         }
         if (!feedbackFresh(channel.feedback, now))
             return MotorCommandResult::StaleFeedback;
-        if (channel.limiter.isHardViolation(
-                channel.feedback.position_rad)) {
-            latchFaultUnlocked(
-                hardLimitViolationReason(
-                    channel.motor.joint_name,
-                    channel.feedback.source,
-                    channel.feedback.position_rad,
-                    channel.limiter));
-            return MotorCommandResult::HardLimitViolation;
-        }
     }
 
+    observing_stop_ = false;
     feedback_hold_latched_ = false;
     feedback_hold_reason_.clear();
     for (auto& entry : channels_) {
+        entry.second.status.reset();
         entry.second.feedback.operation_feedback_valid = false;
         entry.second.last_mit_command = LastMitCommand{};
     }
+    run_deadline_ = now + std::min(RUN_CONFIRMATION_TIMEOUT, feedback_timeout_);
 
     for (const auto& entry : channels_) {
         if (!sendEnable(entry.second.motor.motor_id)) {
-            latchFaultUnlocked(
-                "CAN enable failed on " +
-                entry.second.motor.joint_name);
+            latchFaultUnlocked("CAN enable failed on " + entry.first);
             return MotorCommandResult::CanWriteFailure;
         }
     }
@@ -332,23 +365,125 @@ MotorCommandResult MotorDriver::enableAll()
 bool MotorDriver::stopAll()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return stopAllUnlocked();
+    if (fault_reset_result_ == FaultResetResult::Pending)
+        failFaultResetUnlocked("Fault reset interrupted by another stop");
+
+    const bool receive_queue_clear = clearQueuedFramesUnlocked(false);
+    return stopAllUnlocked(receive_queue_clear);
+}
+
+bool MotorDriver::stopAllImmediately()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (fault_reset_result_ == FaultResetResult::Pending)
+        failFaultResetUnlocked("Fault reset interrupted by another stop");
+    return stopAllUnlocked(false);
+}
+
+bool MotorDriver::stopConfirmed() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return allResetReportedUnlocked();
+}
+
+bool MotorDriver::allRunConfirmed() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return enabled_ && !run_deadline_;
+}
+
+std::optional<MotorStatus> MotorDriver::motorStatus(
+    const std::string& joint_name) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto entry = channels_.find(joint_name);
+    if (entry == channels_.end())
+        return std::nullopt;
+    return entry->second.status;
+}
+
+FaultResetResult MotorDriver::beginFaultReset()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!fault_latched_)
+        return FaultResetResult::NotStarted;
+
+    checkFaultResetDeadlineUnlocked(now_());
+    if (fault_reset_result_ == FaultResetResult::Pending)
+        return FaultResetResult::Pending;
+
+    fault_reset_result_ = FaultResetResult::Pending;
+    fault_reset_failure_reason_.clear();
+    fault_reset_deadline_ = now_() + FAULT_RESET_TIMEOUT;
+    const bool receive_queue_clear = clearQueuedFramesUnlocked(false);
+    const bool stop_sent = stopAllUnlocked(receive_queue_clear);
+    if (!receive_queue_clear) {
+        failFaultResetUnlocked(
+            "Cannot establish a clean receive boundary for fault reset");
+    } else if (!stop_sent) {
+        failFaultResetUnlocked("CAN stop failed during fault reset");
+    } else if (!requestMechanicalPositionsUnlocked()) {
+        failFaultResetUnlocked("CAN position request failed during fault reset");
+    }
+    return fault_reset_result_;
+}
+
+FaultResetResult MotorDriver::confirmFaultReset()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = now_();
+    checkFaultResetDeadlineUnlocked(now);
+    if (fault_reset_result_ != FaultResetResult::Pending ||
+        !allResetReportedUnlocked()) {
+        return fault_reset_result_;
+    }
+
+    for (const auto& entry : channels_) {
+        const Channel& channel = entry.second;
+        if (!fresh(channel.status->received_at, now, feedback_timeout_) ||
+            channel.feedback.source != MotorFeedbackSource::MechanicalPosition ||
+            !feedbackFresh(channel.feedback, now)) {
+            return FaultResetResult::Pending;
+        }
+    }
+    fault_latched_ = false;
+    fault_reason_.clear();
+    fault_reset_result_ = FaultResetResult::Cleared;
+    return fault_reset_result_;
+}
+
+FaultResetResult MotorDriver::cancelFaultReset()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (fault_reset_result_ == FaultResetResult::Pending)
+        failFaultResetUnlocked("Fault reset interrupted by another stop");
+    return fault_reset_result_;
+}
+
+std::string MotorDriver::faultResetFailureReason() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return fault_reset_failure_reason_;
 }
 
 bool MotorDriver::requestMechanicalPositions()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    // Type 17 is the startup/bootstrap position source. Once enabled,
-    // Type 2 replies to Type 1 commands become the primary feedback.
+    // Type 17 bootstraps position while OFF. Type 2 is used while enabled.
     if (enabled_)
         return true;
 
+    const bool success = requestMechanicalPositionsUnlocked();
+    if (!success && fault_reset_result_ == FaultResetResult::Pending)
+        failFaultResetUnlocked("CAN position request failed during fault reset");
+    return success;
+}
+
+bool MotorDriver::requestMechanicalPositionsUnlocked()
+{
     bool success = true;
-    for (const auto& entry : channels_) {
-        success =
-            sendReadMechanicalPosition(entry.second.motor.motor_id) &&
-            success;
-    }
+    for (const auto& entry : channels_)
+        success = sendReadMechanicalPosition(entry.second.motor.motor_id) && success;
     return success;
 }
 
@@ -363,23 +498,57 @@ bool MotorDriver::requestBusVoltages()
     return success;
 }
 
-std::size_t MotorDriver::poll()
+bool MotorDriver::requestRunModes()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (enabled_ || control_policy_ != ControlPolicy::Float)
+        return false;
+    bool sent = true;
+    for (const auto& entry : channels_) {
+        CanFrame frame{buildExtendedId(COMM_READ_PARAMETER, host_id_, entry.second.motor.motor_id), 8, {}};
+        frame.data[0] = PARAM_RUN_MODE & 0xFF;
+        frame.data[1] = PARAM_RUN_MODE >> 8;
+        sent = transport_.send(frame) && sent;
+    }
+    return sent;
+}
+
+void MotorDriver::clearRunModes()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& entry : channels_)
+        entry.second.feedback.run_mode.reset();
+}
+
+void MotorDriver::emergencyFault(std::string reason)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    latchFaultUnlocked(std::move(reason));
+}
+
+std::size_t MotorDriver::poll(std::size_t max_frames, bool status_only)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     std::size_t processed = 0;
 
-    while (true) {
+    while (processed < max_frames) {
         CanFrame frame;
         const CanReceiveResult result =
             transport_.receive(frame, std::chrono::milliseconds(0));
+        const auto now = now_();
+        checkRunDeadlineUnlocked(now);
+        checkFaultResetDeadlineUnlocked(now);
         if (result == CanReceiveResult::Error) {
-            if (!fault_latched_)
+            if (fault_reset_result_ == FaultResetResult::Pending)
+                failFaultResetUnlocked("CAN receive failure during fault reset");
+            else if (!fault_latched_)
                 latchFaultUnlocked("CAN receive failure");
+            observing_stop_ = false;
             break;
         }
         if (result == CanReceiveResult::Timeout)
             break;
-        processFrameUnlocked(frame);
+        processFrameUnlocked(frame, now, status_only);
         ++processed;
     }
     return processed;
@@ -391,9 +560,12 @@ MotorCommandResult MotorDriver::sendMitCommand(
     double target_velocity_rad_s,
     double kp,
     double kd,
-    double feedforward_torque_nm)
+    double feedforward_torque_nm,
+    double* transmitted_joint_torque_nm)
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = now_();
+    checkRunDeadlineUnlocked(now);
     if (fault_latched_)
         return MotorCommandResult::FaultLatched;
     if (!enabled_)
@@ -404,14 +576,8 @@ MotorCommandResult MotorDriver::sendMitCommand(
         return MotorCommandResult::UnknownJoint;
     Channel& channel = channel_entry->second;
 
-    if (feedback_hold_latched_) {
-        if (!sendFeedbackHoldUnlocked(channel)) {
-            latchFaultUnlocked(
-                "CAN feedback-hold command failed on " + joint_name);
-            return MotorCommandResult::CanWriteFailure;
-        }
-        return MotorCommandResult::FeedbackHold;
-    }
+    if (feedback_hold_latched_)
+        return sendFeedbackHoldUnlocked(channel, transmitted_joint_torque_nm);
 
     if (!std::isfinite(target_position_rad) ||
         !std::isfinite(target_velocity_rad_s) ||
@@ -427,28 +593,31 @@ MotorCommandResult MotorDriver::sendMitCommand(
             "Out-of-range position gain on " + joint_name);
         return MotorCommandResult::InvalidCommand;
     }
-    const auto now = std::chrono::steady_clock::now();
-    for (const auto& entry : channels_) {
-        if (!entry.second.feedback.valid) {
-            return enterFeedbackHoldUnlocked(
-                "Missing Type 2 feedback on " + entry.first,
-                channel);
-        }
-        if (!feedbackFresh(entry.second.feedback, now)) {
-            return enterFeedbackHoldUnlocked(
-                "Stale Type 2 feedback on " + entry.first,
-                channel);
-        }
+    if (control_policy_ == ControlPolicy::Float &&
+        (kp != 0 || target_velocity_rad_s != 0 || kd > 3)) {
+        latchFaultUnlocked("Unexpected position command in FLOAT");
+        return MotorCommandResult::InvalidCommand;
     }
-    if (channel.limiter.isHardViolation(
-            channel.feedback.position_rad)) {
-        latchFaultUnlocked(
-            hardLimitViolationReason(
-                joint_name,
-                channel.feedback.source,
-                channel.feedback.position_rad,
-                channel.limiter));
-        return MotorCommandResult::HardLimitViolation;
+    if (control_policy_ == ControlPolicy::Position) {
+        for (const auto& entry : channels_) {
+            if (!entry.second.feedback.valid) {
+                return enterFeedbackHoldUnlocked(
+                    "Missing Type 2 feedback on " + entry.first,
+                    channel,
+                    transmitted_joint_torque_nm);
+            }
+            if (!feedbackFresh(entry.second.feedback, now)) {
+                return enterFeedbackHoldUnlocked(
+                    "Stale Type 2 feedback on " + entry.first,
+                    channel,
+                    transmitted_joint_torque_nm);
+            }
+        }
+        if (channel.limiter.isHardViolation(channel.feedback.position_rad)) {
+            latchFaultUnlocked(hardLimitViolationReason(
+                joint_name, channel.feedback.source, channel.feedback.position_rad, channel.limiter));
+            return MotorCommandResult::HardLimitViolation;
+        }
     }
 
     const std::optional<double> safe_target =
@@ -482,14 +651,13 @@ MotorCommandResult MotorDriver::sendMitCommand(
     }
     const double motor_position =
         jointToMotorPosition(channel.motor, *safe_target);
-    if (!sendMitFrame(
-            channel.motor.motor_id,
-            motor_position,
-            motor_velocity,
-            kp,
-            kd,
-            motor_torque)) {
-        latchFaultUnlocked("CAN MIT command failed on " + joint_name);
+    const auto sent = sendMitFrame(
+        channel.motor.motor_id, motor_position, motor_velocity, kp, kd, motor_torque);
+    if (sent != CanSendResult::Sent) {
+        if (control_policy_ == ControlPolicy::Float && sent == CanSendResult::WouldBlock)
+            return MotorCommandResult::CanWriteWouldBlock;
+        latchFaultUnlocked((sent == CanSendResult::Rejected ?
+            "FLOAT transmission restriction rejected MIT on " : "CAN MIT command failed on ") + joint_name);
         return MotorCommandResult::CanWriteFailure;
     }
 
@@ -499,10 +667,29 @@ MotorCommandResult MotorDriver::sendMitCommand(
         kd,
         motor_torque,
         true};
+    reportTransmittedTorqueUnlocked(channel, transmitted_joint_torque_nm);
 
     return *safe_target == target_position_rad
         ? MotorCommandResult::Sent
         : MotorCommandResult::TargetClamped;
+}
+
+MotorCommandResult MotorDriver::sendFeedbackHold(
+    const std::string& joint_name, double* transmitted_joint_torque_nm)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    checkRunDeadlineUnlocked(now_());
+    if (fault_latched_)
+        return MotorCommandResult::FaultLatched;
+    if (!enabled_)
+        return MotorCommandResult::NotEnabled;
+    if (!feedback_hold_latched_)
+        return MotorCommandResult::HoldNotLatched;
+
+    const auto entry = channels_.find(joint_name);
+    if (entry == channels_.end())
+        return MotorCommandResult::UnknownJoint;
+    return sendFeedbackHoldUnlocked(entry->second, transmitted_joint_torque_nm);
 }
 
 std::optional<MotorFeedback> MotorDriver::feedback(
@@ -518,7 +705,7 @@ std::optional<MotorFeedback> MotorDriver::feedback(
 bool MotorDriver::allFeedbackValid() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = now_();
     return std::all_of(
         channels_.begin(),
         channels_.end(),
@@ -562,8 +749,7 @@ bool MotorDriver::feedbackFresh(
     const MotorFeedback& feedback,
     std::chrono::steady_clock::time_point now) const noexcept
 {
-    return feedback.valid &&
-           now - feedback.received_at <= feedback_timeout_;
+    return feedback.valid && fresh(feedback.received_at, now, feedback_timeout_);
 }
 
 bool MotorDriver::sendEnable(std::uint8_t motor_id)
@@ -573,7 +759,7 @@ bool MotorDriver::sendEnable(std::uint8_t motor_id)
         COMM_ENABLE,
         host_id_,
         motor_id);
-    frame.dlc = 0;
+    frame.dlc = power_format_ == PowerFrameFormat::Rs02ZeroPadded ? 8 : 0;
     return transport_.send(frame);
 }
 
@@ -584,7 +770,7 @@ bool MotorDriver::sendStop(std::uint8_t motor_id)
         COMM_STOP,
         host_id_,
         motor_id);
-    frame.dlc = 0;
+    frame.dlc = power_format_ == PowerFrameFormat::Rs02ZeroPadded ? 8 : 0;
     return transport_.send(frame);
 }
 
@@ -616,7 +802,7 @@ bool MotorDriver::sendReadBusVoltage(std::uint8_t motor_id)
     return transport_.send(frame);
 }
 
-bool MotorDriver::sendMitFrame(
+CanSendResult MotorDriver::sendMitFrame(
     std::uint8_t motor_id,
     double position_rad,
     double velocity_rad_s,
@@ -649,7 +835,7 @@ bool MotorDriver::sendMitFrame(
         frame.data,
         6,
         encodeUnsigned(kd, RS02_OPERATION_MAX_KD));
-    return transport_.send(frame);
+    return transport_.sendDetailed(frame);
 }
 
 bool MotorDriver::allLastMitCommandsValidUnlocked() const
@@ -662,22 +848,45 @@ bool MotorDriver::allLastMitCommandsValidUnlocked() const
         });
 }
 
-bool MotorDriver::sendFeedbackHoldUnlocked(Channel& channel)
+void MotorDriver::reportTransmittedTorqueUnlocked(
+    const Channel& channel, double* transmitted_joint_torque_nm) const
+{
+    if (transmitted_joint_torque_nm == nullptr)
+        return;
+
+    const double motor_torque_nm = decodeRs02Torque(
+        encodeRs02Torque(channel.last_mit_command.motor_torque_nm));
+    *transmitted_joint_torque_nm = motorToJointTorque(
+        channel.motor.position_sign,
+        channel.motor.joint_to_motor_ratio,
+        motor_torque_nm);
+}
+
+MotorCommandResult MotorDriver::sendFeedbackHoldUnlocked(
+    Channel& channel, double* transmitted_joint_torque_nm)
 {
     const LastMitCommand& command = channel.last_mit_command;
-    return command.valid &&
-           sendMitFrame(
-               channel.motor.motor_id,
-               command.motor_position_rad,
-               0.0,
-               command.kp,
-               command.kd,
-               command.motor_torque_nm);
+    if (!command.valid ||
+        sendMitFrame(
+            channel.motor.motor_id,
+            command.motor_position_rad,
+            0.0,
+            command.kp,
+            command.kd,
+            command.motor_torque_nm) != CanSendResult::Sent) {
+        latchFaultUnlocked(
+            "CAN feedback-hold command failed on " + channel.motor.joint_name);
+        return MotorCommandResult::CanWriteFailure;
+    }
+
+    reportTransmittedTorqueUnlocked(channel, transmitted_joint_torque_nm);
+    return MotorCommandResult::FeedbackHold;
 }
 
 MotorCommandResult MotorDriver::enterFeedbackHoldUnlocked(
     std::string reason,
-    Channel& channel)
+    Channel& channel,
+    double* transmitted_joint_torque_nm)
 {
     if (!allLastMitCommandsValidUnlocked()) {
         latchFaultUnlocked(
@@ -688,56 +897,112 @@ MotorCommandResult MotorDriver::enterFeedbackHoldUnlocked(
 
     feedback_hold_latched_ = true;
     feedback_hold_reason_ = std::move(reason);
-    if (!sendFeedbackHoldUnlocked(channel)) {
-        latchFaultUnlocked(
-            "CAN feedback-hold command failed on " +
-            channel.motor.joint_name);
-        return MotorCommandResult::CanWriteFailure;
-    }
-    return MotorCommandResult::FeedbackHold;
+    return sendFeedbackHoldUnlocked(channel, transmitted_joint_torque_nm);
 }
 
-bool MotorDriver::stopAllUnlocked()
+bool MotorDriver::stopAllUnlocked(bool observe_reset)
 {
     bool success = true;
-    for (const auto& entry : channels_) {
-        success =
-            sendStop(entry.second.motor.motor_id) &&
-            success;
-    }
+    for (const auto& entry : channels_)
+        success = sendStop(entry.second.motor.motor_id) && success;
+
     enabled_ = false;
+    run_deadline_.reset();
+    observing_stop_ = observe_reset && success;
     feedback_hold_latched_ = false;
     feedback_hold_reason_.clear();
     for (auto& entry : channels_) {
-        entry.second.last_mit_command = LastMitCommand{};
-        entry.second.feedback.valid = false;
-        entry.second.feedback.operation_feedback_valid = false;
-        entry.second.feedback.source = MotorFeedbackSource::None;
-        entry.second.feedback.received_at = {};
-        entry.second.feedback.operation_received_at = {};
+        Channel& channel = entry.second;
+        channel.status.reset();
+        channel.last_mit_command = {};
+        channel.feedback.valid = false;
+        channel.feedback.operation_feedback_valid = false;
+        channel.feedback.hard_limit_violation = false;
+        channel.feedback.source = MotorFeedbackSource::None;
+        channel.feedback.received_at = {};
+        channel.feedback.operation_received_at = {};
     }
     return success;
+}
+
+bool MotorDriver::allResetReportedUnlocked() const
+{
+    return observing_stop_ && std::all_of(
+        channels_.begin(), channels_.end(), [](const auto& entry) {
+            const auto& status = entry.second.status;
+            return status && status->mode_state == MODE_RESET &&
+                   status->fault_flags == 0;
+        });
+}
+
+bool MotorDriver::clearQueuedFramesUnlocked(bool update_off_feedback)
+{
+    // Drop already queued status/position replies from earlier operations.
+    // RS02 replies carry no transaction ID, so later arrivals can still be
+    // indistinguishable from replies to the new operation.
+    for (std::size_t i = 0; i < MAX_QUEUED_FRAMES; ++i) {
+        CanFrame frame;
+        switch (transport_.receive(frame, std::chrono::milliseconds(0))) {
+        case CanReceiveResult::Timeout:
+            return true;
+        case CanReceiveResult::Error:
+            return false;
+        case CanReceiveResult::Received:
+            if (update_off_feedback &&
+                communicationType(frame) == COMM_READ_PARAMETER) {
+                processFrameUnlocked(frame, now_());
+            }
+            break;
+        }
+    }
+    return false;
+}
+
+void MotorDriver::checkRunDeadlineUnlocked(Clock::time_point now)
+{
+    if (!enabled_ || !run_deadline_ || now < *run_deadline_)
+        return;
+
+    for (const auto& entry : channels_) {
+        if (!entry.second.feedback.operation_feedback_valid) {
+            latchFaultUnlocked("Run confirmation timed out on " + entry.first);
+            return;
+        }
+    }
+}
+
+void MotorDriver::checkFaultResetDeadlineUnlocked(Clock::time_point now)
+{
+    if (fault_reset_result_ == FaultResetResult::Pending &&
+        now >= fault_reset_deadline_) {
+        failFaultResetUnlocked("Fault reset confirmation timed out");
+    }
+}
+
+void MotorDriver::failFaultResetUnlocked(std::string reason)
+{
+    fault_reset_result_ = FaultResetResult::Failed;
+    fault_reset_failure_reason_ = std::move(reason);
 }
 
 void MotorDriver::latchFaultUnlocked(std::string reason)
 {
     fault_latched_ = true;
     fault_reason_ = std::move(reason);
-    (void)stopAllUnlocked();
+    fault_reset_result_ = FaultResetResult::NotStarted;
+    fault_reset_failure_reason_.clear();
+    // A fault stop must not wait for the receive queue to drain.
+    (void)stopAllUnlocked(false);
 }
 
-void MotorDriver::processFrameUnlocked(const CanFrame& frame)
+void MotorDriver::processFrameUnlocked(const CanFrame& frame, Clock::time_point now,
+                                       bool status_only)
 {
     if (destinationHostId(frame) != host_id_ || frame.dlc != 8)
         return;
 
     const std::uint8_t communication_type = communicationType(frame);
     if (communication_type == COMM_OPERATION_FEEDBACK) {
-        // Type 2 frames queued during a stop transition must not become the
-        // next enable's bootstrap position.
-        if (!enabled_)
-            return;
-
         const auto decoded = decodeRs02OperationFeedback(
             frame,
             host_id_);
@@ -749,11 +1014,35 @@ void MotorDriver::processFrameUnlocked(const CanFrame& frame)
             return;
 
         Channel& channel = channels_.at(joint->second);
+        channel.status = MotorStatus{decoded->fault_flags, decoded->mode_state, now};
+        if (!enabled_) {
+            if (decoded->fault_flags != 0 &&
+                fault_reset_result_ == FaultResetResult::Pending) {
+                failFaultResetUnlocked(
+                    "Motor fault during reset on " + joint->second);
+            }
+            return;
+        }
+
+        if (decoded->fault_flags != 0) {
+            latchFaultUnlocked(
+                "RS02 Type 2 fault flags " +
+                std::to_string(decoded->fault_flags) +
+                " on " + joint->second);
+            return;
+        }
+        if (decoded->mode_state != MODE_RUN) {
+            if (channel.feedback.operation_feedback_valid)
+                latchFaultUnlocked("Motor left Run on " + joint->second);
+            return;
+        }
+
+        if (status_only)
+            return;
         const std::optional<double> previous_position =
             channel.feedback.valid
             ? std::optional<double>(channel.feedback.position_rad)
             : std::nullopt;
-        const auto received_at = std::chrono::steady_clock::now();
 
         channel.feedback.position_rad = motorToJointPosition(
             channel.motor,
@@ -769,21 +1058,20 @@ void MotorDriver::processFrameUnlocked(const CanFrame& frame)
             decoded->temperature_celsius;
         channel.feedback.fault_flags = decoded->fault_flags;
         channel.feedback.mode_state = decoded->mode_state;
+        if (!channel.feedback.operation_feedback_valid) {
+            channel.feedback.first_run_position_rad = channel.feedback.position_rad;
+            channel.feedback.first_run_temperature_celsius = channel.feedback.temperature_celsius;
+        }
         channel.feedback.source = MotorFeedbackSource::Operation;
         channel.feedback.valid = true;
         channel.feedback.operation_feedback_valid = true;
-        channel.feedback.received_at = received_at;
-        channel.feedback.operation_received_at = received_at;
-
-        if (channel.feedback.fault_flags != 0) {
-            latchFaultUnlocked(
-                "RS02 Type 2 fault flags " +
-                std::to_string(channel.feedback.fault_flags) +
-                " on " + joint->second);
-            return;
-        }
-        if (channel.limiter.isHardViolation(
-                channel.feedback.position_rad)) {
+        channel.feedback.received_at = now;
+        channel.feedback.operation_received_at = now;
+        ++channel.feedback.sample_sequence;
+        ++channel.feedback.operation_sequence;
+        channel.feedback.hard_limit_violation =
+            channel.limiter.isHardViolation(channel.feedback.position_rad);
+        if (channel.feedback.hard_limit_violation && control_policy_ == ControlPolicy::Position) {
             latchFaultUnlocked(
                 hardLimitViolationReason(
                     joint->second,
@@ -791,11 +1079,18 @@ void MotorDriver::processFrameUnlocked(const CanFrame& frame)
                     channel.feedback.position_rad,
                     channel.limiter,
                     previous_position));
+            return;
+        }
+        if (run_deadline_ && std::all_of(
+                channels_.begin(), channels_.end(), [](const auto& entry) {
+                    return entry.second.feedback.operation_feedback_valid;
+                })) {
+            run_deadline_.reset();
         }
         return;
     }
 
-    if (communication_type != COMM_READ_PARAMETER)
+    if (status_only || communication_type != COMM_READ_PARAMETER)
         return;
 
     const std::uint16_t parameter =
@@ -807,15 +1102,24 @@ void MotorDriver::processFrameUnlocked(const CanFrame& frame)
         return;
 
     Channel& channel = channels_.at(joint->second);
+    if (parameter == PARAM_RUN_MODE && control_policy_ == ControlPolicy::Float) {
+        if (!enabled_ && frame.data[2] == 0 && frame.data[3] == 0) {
+            channel.feedback.run_mode = frame.data[4];
+            channel.feedback.run_mode_received_at = now;
+        }
+        return;
+    }
     if (parameter == PARAM_BUS_VOLTAGE) {
         const double bus_voltage_v =
             unpackFloatLittleEndian(frame.data, 4);
-        if (!std::isfinite(bus_voltage_v) || bus_voltage_v < 0.0)
+        if (!std::isfinite(bus_voltage_v) || bus_voltage_v < 0.0) {
+            if (control_policy_ == ControlPolicy::Float)
+                channel.feedback.bus_voltage_valid = false;
             return;
+        }
         channel.feedback.bus_voltage_v = bus_voltage_v;
         channel.feedback.bus_voltage_valid = true;
-        channel.feedback.bus_voltage_received_at =
-            std::chrono::steady_clock::now();
+        channel.feedback.bus_voltage_received_at = now;
         return;
     }
 
@@ -827,30 +1131,17 @@ void MotorDriver::processFrameUnlocked(const CanFrame& frame)
     if (parameter != PARAM_MECHANICAL_POSITION) {
         return;
     }
-    const std::optional<double> previous_position =
-        channel.feedback.valid
-        ? std::optional<double>(channel.feedback.position_rad)
-        : std::nullopt;
-    channel.feedback.position_rad =
-        motorToJointPosition(
-            channel.motor,
-            unpackFloatLittleEndian(frame.data, 4));
-    channel.feedback.source =
-        MotorFeedbackSource::MechanicalPosition;
-    channel.feedback.valid = true;
-    channel.feedback.received_at =
-        std::chrono::steady_clock::now();
-
-    if (channel.limiter.isHardViolation(
-            channel.feedback.position_rad)) {
-        latchFaultUnlocked(
-            hardLimitViolationReason(
-                joint->second,
-                channel.feedback.source,
-                channel.feedback.position_rad,
-                channel.limiter,
-                previous_position));
-    }
+    const double position_rad = motorToJointPosition(
+        channel.motor, unpackFloatLittleEndian(frame.data, 4));
+    const bool valid = std::isfinite(position_rad);
+    ++channel.feedback.sample_sequence;
+    channel.feedback.position_rad = position_rad;
+    channel.feedback.valid = valid;
+    channel.feedback.source = valid
+        ? MotorFeedbackSource::MechanicalPosition : MotorFeedbackSource::None;
+    channel.feedback.received_at = valid ? now : Clock::time_point{};
+    channel.feedback.hard_limit_violation =
+        valid && channel.limiter.isHardViolation(position_rad);
 }
 
 }  // namespace raven_control::hal

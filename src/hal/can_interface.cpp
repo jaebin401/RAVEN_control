@@ -17,7 +17,7 @@
 
 namespace raven_control::hal {
 
-CanInterface::CanInterface(const std::string& interface_name)
+CanInterface::CanInterface(const std::string& interface_name, SocketMode mode)
     : interface_name_(interface_name)
 {
     if (interface_name_.empty() || interface_name_.size() >= IFNAMSIZ) {
@@ -25,7 +25,9 @@ CanInterface::CanInterface(const std::string& interface_name)
             "Invalid CAN interface name: '" + interface_name_ + "'");
     }
 
-    socket_ = ::socket(PF_CAN, SOCK_RAW, CAN_RAW);
+    const int socket_type = mode == SocketMode::Nonblocking
+        ? SOCK_RAW | SOCK_NONBLOCK : SOCK_RAW;
+    socket_ = ::socket(PF_CAN, socket_type, CAN_RAW);
     if (socket_ < 0) {
         throw std::runtime_error(
             "SocketCAN socket creation failed: " +
@@ -67,8 +69,13 @@ CanInterface::~CanInterface()
 
 bool CanInterface::send(const CanFrame& frame)
 {
+    return sendDetailed(frame) == CanSendResult::Sent;
+}
+
+CanSendResult CanInterface::sendDetailed(const CanFrame& frame)
+{
     if (socket_ < 0 || frame.dlc > frame.data.size())
-        return false;
+        return CanSendResult::Error;
 
     can_frame linux_frame{};
     linux_frame.can_id = (frame.id & CAN_EFF_MASK) | CAN_EFF_FLAG;
@@ -80,7 +87,11 @@ bool CanInterface::send(const CanFrame& frame)
 
     const ssize_t written =
         ::write(socket_, &linux_frame, sizeof(linux_frame));
-    return written == static_cast<ssize_t>(sizeof(linux_frame));
+    if (written == static_cast<ssize_t>(sizeof(linux_frame)))
+        return CanSendResult::Sent;
+    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS))
+        return CanSendResult::WouldBlock;
+    return CanSendResult::Error;
 }
 
 CanReceiveResult CanInterface::receive(
@@ -115,12 +126,16 @@ CanReceiveResult CanInterface::receive(
     can_frame linux_frame{};
     const ssize_t received =
         ::read(socket_, &linux_frame, sizeof(linux_frame));
+    if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        return CanReceiveResult::Timeout;
     if (received != static_cast<ssize_t>(sizeof(linux_frame)))
         return CanReceiveResult::Error;
-    if ((linux_frame.can_id & CAN_EFF_FLAG) == 0)
-        return CanReceiveResult::Timeout;
-
     frame = {};
+    // A consumed standard frame does not mean the receive queue is empty.
+    // Return an empty frame so RS02 decoders ignore it and draining continues.
+    if ((linux_frame.can_id & CAN_EFF_FLAG) == 0)
+        return CanReceiveResult::Received;
+
     frame.id = linux_frame.can_id & CAN_EFF_MASK;
     frame.dlc = std::min<std::uint8_t>(
         linux_frame.can_dlc,

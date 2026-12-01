@@ -1,0 +1,21 @@
+# FLOAT은 모터 실제 시험과 한계 실측 전까지 두 확인값 모두 false로 둔다.
+float_enabled: false
+hand_limits_confirmed: false
+
+# 제안값. 실기에서 사용하기 전에 전원·모터 사양과 가동 범위를 확인한다.
+voltage_warning_v: 32
+temperature_warning_c: 60
+overspeed_rad_s: 1.5
+log_directory: "logs"
+
+# 아래 각도(rad), 토크(N·m), K(N·m/rad), Kd(N·m·s/rad)는 예시다.
+# 기존 joint_limits.yaml의 실제 하드 리밋과 별도로 검사한다.
+joints:
+  shoulder_Joint: &example_wall
+    wall_min_rad: -0.25
+    wall_max_rad: 0.25
+    wall_k_nm_rad: 20
+    wall_max_torque_nm: 0.5
+    wall_kd_nm_s_rad: 1.8
+  upperArm_Joint: *example_wall
+  foreArm_Joint: *example_wall

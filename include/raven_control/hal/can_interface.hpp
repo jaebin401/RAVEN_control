@@ -13,6 +13,8 @@ struct CanFrame {
     std::array<std::uint8_t, 8> data{};
 };
 
+enum class CanSendResult { Sent, WouldBlock, Error, Rejected };
+
 enum class CanReceiveResult {
     Received,
     Timeout,
@@ -24,6 +26,10 @@ public:
     virtual ~CanTransport() = default;
 
     [[nodiscard]] virtual bool send(const CanFrame& frame) = 0;
+    [[nodiscard]] virtual CanSendResult sendDetailed(const CanFrame& frame)
+    {
+        return send(frame) ? CanSendResult::Sent : CanSendResult::Error;
+    }
     [[nodiscard]] virtual CanReceiveResult receive(
         CanFrame& frame,
         std::chrono::milliseconds timeout) = 0;
@@ -31,13 +37,16 @@ public:
 
 class CanInterface final : public CanTransport {
 public:
-    explicit CanInterface(const std::string& interface_name);
+    enum class SocketMode { Default, Nonblocking };
+    explicit CanInterface(const std::string& interface_name,
+                          SocketMode mode = SocketMode::Default);
     ~CanInterface() override;
 
     CanInterface(const CanInterface&) = delete;
     CanInterface& operator=(const CanInterface&) = delete;
 
     [[nodiscard]] bool send(const CanFrame& frame) override;
+    [[nodiscard]] CanSendResult sendDetailed(const CanFrame& frame) override;
     [[nodiscard]] CanReceiveResult receive(
         CanFrame& frame,
         std::chrono::milliseconds timeout) override;
