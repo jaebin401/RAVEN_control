@@ -1,3 +1,5 @@
+# 프로젝트와 빌드 옵션
+# C++17을 사용하며 ROS 2 브리지와 Pinocchio 중력 모델 옵션은 기본으로 켜져 있다.
 cmake_minimum_required(VERSION 3.22)
 
 project(RAVEN_control VERSION 0.2.0 LANGUAGES CXX)
@@ -23,6 +25,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# 외부 라이브러리 검색
+# Linux에서는 yaml-cpp가 필요하고, Pinocchio는 해당 옵션을 켰을 때 필요하다.
 find_package(Threads REQUIRED)
 find_package(yaml-cpp QUIET)
 if(RAVEN_ENABLE_PINOCCHIO_DYNAMICS)
@@ -47,6 +51,7 @@ else()
         "safety tests can build, but loading YAML is unavailable.")
 endif()
 
+# 라이브러리와 실행파일에 공통으로 적용하는 컴파일러 경고 옵션.
 function(raven_enable_warnings target)
     target_compile_options(
         ${target}
@@ -54,6 +59,10 @@ function(raven_enable_warnings target)
     )
 endfunction()
 
+# 공통 정적 라이브러리
+# add_library에 STATIC을 지정해 여러 앱이 재사용할 라이브러리를 만든다.
+# target_link_libraries는 필요한 라이브러리를 연결한다.
+# 예를 들어 raven_gravity_control은 raven_hal을 쓰고, raven_hal은 raven_safety를 쓴다.
 add_library(
     raven_safety
     STATIC
@@ -165,6 +174,8 @@ if(RAVEN_ENABLE_PINOCCHIO_DYNAMICS)
     raven_enable_warnings(raven_pinocchio_dynamics)
 endif()
 
+# 중력 모델 점검 도구
+# 이 구간은 Linux 전용 조건 밖에 있다. Pinocchio용 도구는 옵션이 켜졌을 때만 빌드한다.
 add_executable(
     gravity_model_check
     tools/gravity_model_check.cpp
@@ -187,6 +198,9 @@ if(RAVEN_ENABLE_PINOCCHIO_DYNAMICS)
     raven_enable_warnings(pinocchio_gravity_model_check)
 endif()
 
+# 실행 시 읽는 YAML 준비
+# CMake 구성 단계에서 빌드 폴더의 config/로 복사한다.
+# 로컬 YAML이 있으면 우선 사용하고, 없으면 .example.yaml을 사용한다.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/config")
 
 function(raven_copy_runtime_config local_name example_name)
@@ -213,6 +227,8 @@ raven_copy_runtime_config(
     motor_config.example.yaml
 )
 
+# CTest 자동 테스트
+# BUILD_TESTING이 켜지면 테스트를 정의한다. add_test는 CTest에서 실행할 명령을 등록한다.
 include(CTest)
 if(BUILD_TESTING)
     add_executable(
@@ -323,6 +339,7 @@ if(BUILD_TESTING)
         COMMAND mit_command_pipeline_test
     )
 
+    # Python이 있으면 기존 스크립트를 테스트로 등록해 별도 실행파일 없이 실행한다.
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(
@@ -369,9 +386,13 @@ if(BUILD_TESTING)
     )
 endif()
 
+# Linux 전용 빌드
+# SocketCAN 구현을 앞에서 선언한 raven_hal에 추가한다.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(raven_hal PRIVATE src/hal/can_interface.cpp)
 
+    # ROS 2 브리지는 옵션과 필요한 패키지가 있으면 앱 실행파일 1개를 추가한다.
+    # Pinocchio 옵션과는 독립이다.
     if(RAVEN_BUILD_ROS2_BRIDGE)
         find_package(ament_cmake QUIET)
         find_package(rclcpp QUIET)
@@ -400,6 +421,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         endif()
     endif()
 
+    # 이 함수도 add executable을 호출해 지정한 이름의 실행파일을 정의한다.
     function(raven_add_linux_executable target source)
         add_executable(${target} ${source})
         target_link_libraries(${target} PRIVATE Threads::Threads)
@@ -411,6 +433,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         tools/motor_id_config.cpp
     )
 
+    # Pinocchio를 사용하는 Linux 앱과 게인 조정 도구.
     if(RAVEN_ENABLE_PINOCCHIO_DYNAMICS)
         add_executable(
             motor_gain_tuner
@@ -425,6 +448,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         )
         raven_enable_warnings(motor_gain_tuner)
 
+        # apps/debug/는 디버그 실행파일 1개를 만든다.
+        # 바로 뒤의 apps/ 최상위 .cpp 4개도 각각 별도 실행파일로 빌드한다.
         add_executable(
             position_control_multi
             apps/debug/position_control_multi.cpp
@@ -499,6 +524,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "demos will not be built.")
     endif()
 
+    # 관절 특성 측정 도구는 BUILD_TESTING과 별개로 Linux에서 빌드한다.
+    # Pinocchio가 켜져 있으면 중력 모델 라이브러리도 연결한다.
     add_executable(
         joint_characterization
         tests/hardware/joint_characterization.cpp
