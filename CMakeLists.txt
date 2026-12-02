@@ -227,6 +227,23 @@ raven_copy_runtime_config(
     motor_config.example.yaml
 )
 
+# 통합 제어기는 기존 앱에서 옮긴 계산과 재생 코드를 함께 사용한다.
+if(RAVEN_HAS_YAML_CPP)
+    add_library(raven_app STATIC
+        src/app/controller.cpp
+        src/app/multi_control.cpp
+        src/app/terminal.cpp
+        src/app/quintic.cpp
+        src/app/teach_session.cpp
+        src/app/playback_source.cpp
+        src/app/script_source.cpp
+        src/app/coordinated_source.cpp
+    )
+    target_link_libraries(raven_app PUBLIC raven_gravity_control raven_logging
+        PRIVATE ${RAVEN_YAML_CPP_TARGET})
+    raven_enable_warnings(raven_app)
+endif()
+
 # CTest 자동 테스트
 # BUILD_TESTING이 켜지면 테스트를 정의한다. add_test는 CTest에서 실행할 명령을 등록한다.
 include(CTest)
@@ -329,10 +346,15 @@ if(BUILD_TESTING)
         mit_command_pipeline_test
         tests/mit_command_pipeline_test.cpp
     )
-    target_link_libraries(
-        mit_command_pipeline_test
-        PRIVATE raven_gravity_control
-    )
+    # 모의 CAN으로 통합 모드 전환과 기존 동작의 목표값을 확인한다.
+    if(TARGET raven_app)
+        target_link_libraries(mit_command_pipeline_test PRIVATE raven_app)
+        target_compile_definitions(mit_command_pipeline_test PRIVATE
+            RAVEN_TEST_INTEGRATED_APP=1
+            RAVEN_INTEGRATION_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/config/demos/joint_monkey.yaml")
+    else()
+        target_link_libraries(mit_command_pipeline_test PRIVATE raven_gravity_control)
+    endif()
     raven_enable_warnings(mit_command_pipeline_test)
     add_test(
         NAME mit_command_pipeline_test
@@ -432,6 +454,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         motor_id_config
         tools/motor_id_config.cpp
     )
+
+    # 실기 통합 앱은 SocketCAN과 기존 Pinocchio 중력 모델을 사용한다.
+    if(TARGET raven_app AND RAVEN_ENABLE_PINOCCHIO_DYNAMICS)
+        raven_add_linux_executable(raven_main apps/main.cpp)
+        target_link_libraries(raven_main PRIVATE raven_app raven_pinocchio_dynamics)
+    endif()
 
     # Pinocchio를 사용하는 Linux 앱과 게인 조정 도구.
     if(RAVEN_ENABLE_PINOCCHIO_DYNAMICS)

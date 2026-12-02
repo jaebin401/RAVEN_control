@@ -2,6 +2,11 @@
 
 #include "raven_control/hal/rs02_operation_feedback.hpp"
 
+#ifdef RAVEN_TEST_INTEGRATED_APP
+#include "raven_control/app/quintic.hpp"
+#include "raven_control/hal/mit_torque_codec.hpp"
+#endif
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -335,6 +340,214 @@ void testDisabledPositionControlForcesZeroGainsButKeepsGravity()
           "zero-gain cycle must emit one MIT frame per joint");
 }
 
+#ifdef RAVEN_TEST_INTEGRATED_APP
+void testIntegratedModes()
+{
+    using namespace std::chrono_literals;
+    using namespace raven_control;
+    using namespace raven_control::app;
+    FakeCanTransport transport;
+    auto config = runtimeConfig();
+    const auto limits = limiters();
+    const auto bindings = bindConfiguredJoints(config);
+    hal::MotorDriver driver(transport, app::motorMap(bindings), limits);
+    config.position_control_enabled = true;
+    control::MitCommandPipeline pipeline(driver, std::make_unique<FixedGravityModel>(),
+        config, {JOINT_NAMES[0], JOINT_NAMES[1], JOINT_NAMES[2]});
+    config.position_control_enabled = false;
+
+    Mode mode = Mode::Off;
+    ControlStates states{};
+    const auto readType17 = [&](float q) {
+        check(driver.requestMechanicalPositions(), "Type 17 requests sent");
+        for (std::uint8_t id = 1; id <= 3; ++id)
+            transport.incoming.push_back(positionFeedback(id, q * id));
+        driver.poll();
+    };
+    check(driver.stopAll(), "integration startup stop sent");
+    readType17(0.05F);
+    auto next_request = Clock::now();
+    refreshFeedback(driver, config, Clock::now(), next_request);
+    for (const auto& frame : transport.sent)
+        check(communicationType(frame) != 1 && communicationType(frame) != 3,
+              "OFF sends no MIT or enable frames");
+
+    check(selectPoweredMode(Mode::Feedforward, mode, driver, pipeline, config, bindings, states),
+          "type 17 feedback enables FF");
+    for (std::uint8_t id = 1; id <= 3; ++id)
+        transport.incoming.push_back(operationFeedback(id, 0.18 * id));
+    driver.poll();
+    const auto measured = readPositions(driver, hal::MotorFeedbackSource::Operation,
+                                         config.feedback_timeout, Clock::now());
+    check(measured.has_value(), "FF measures the Type 2 angles");
+    transport.sent.clear();
+    sendMultiControl(pipeline, config, states, Clock::now() + 100ms);
+    check(transport.sent.size() == 3, "FF sends exactly three commands");
+    const auto previous_gravity = pipeline.lastAppliedFeedforwardTorque();
+    check(std::abs(previous_gravity[1]-1.0) < 1e-12 &&
+          std::abs(previous_gravity[2]+0.5) < 1e-12, "FF keeps the original gravity model output");
+    for (const auto& frame : transport.sent) {
+        const auto axis = (frame.id & 255U) - 1;
+        check(communicationType(frame) == 1 &&
+              frame.data[4] == 0 && frame.data[5] == 0 && frame.data[6] == 0 && frame.data[7] == 0,
+              "FF produces zero Kp/Kd on all motor frames");
+        check(std::abs(hal::decodeRs02Torque((frame.id >> 8) & 0xffffU) -
+                       previous_gravity.at(axis)) < 0.001,
+              "transmitted torque agrees with the shared feedforward pipeline");
+    }
+
+    const auto checkPositionCommand = [&](const JointVector& expected, const std::string& transition) {
+        check(setpoint(states) == expected, transition + " seeds the measured angles");
+        transport.sent.clear();
+        sendMultiControl(pipeline, config, states, Clock::now() + 100ms);
+        check(transport.sent.size() == 3, transition + " sends one command per joint");
+        for (const auto& frame : transport.sent) {
+            const auto axis = (frame.id & 255U) - 1;
+            const auto angle_code = (static_cast<unsigned>(frame.data[0]) << 8) | frame.data[1];
+            const auto angle = (angle_code / 32767.5 - 1.0) * (4 * PI);
+            check(communicationType(frame) == 1 && std::abs(angle - expected.at(axis)) < 0.001 &&
+                  (frame.data[4] || frame.data[5]) && (frame.data[6] || frame.data[7]),
+                  transition + " sends the measured POSITION target and configured gains");
+        }
+    };
+
+    if (!measured)
+        return;
+    transport.sent.clear();
+    check(selectPoweredMode(Mode::Position, mode, driver, pipeline, config, bindings, states),
+          "FF to POSITION uses fresh Type 2");
+    check(transport.sent.empty(), "FF to POSITION does not re-enable motors");
+    checkPositionCommand(*measured, "FF to POSITION");
+    check(pipeline.lastAppliedFeedforwardTorque() == previous_gravity, "FF to POSITION keeps gravity");
+
+    check(driver.stopAll(), "stop before OFF to POSITION case");
+    mode = Mode::Off;
+    readType17(0.07F);
+    const auto off_pose = readPositions(driver, hal::MotorFeedbackSource::MechanicalPosition,
+                                        config.feedback_timeout, Clock::now());
+    check(off_pose.has_value() &&
+          selectPoweredMode(Mode::Position, mode, driver, pipeline, config, bindings, states),
+          "OFF to POSITION requires and uses fresh Type 17");
+    for (std::uint8_t id = 1; id <= 3; ++id)
+        transport.incoming.push_back(operationFeedback(id, 0.07 * id));
+    driver.poll();
+    if (off_pose)
+        checkPositionCommand(*off_pose, "OFF to POSITION");
+}
+
+void testFeedforwardMatchesLegacyOnWire()
+{
+    using namespace std::chrono_literals;
+    using namespace raven_control;
+    using namespace raven_control::app;
+
+    auto original_config = runtimeConfig();
+    original_config.position_control_enabled = false;
+    auto integrated_config = original_config;
+    integrated_config.position_control_enabled = true;
+    const auto limits = limiters();
+    const auto bindings = bindConfiguredJoints(integrated_config);
+    FakeCanTransport original_can, integrated_can;
+    hal::MotorDriver original_driver(original_can, app::motorMap(bindings), limits);
+    hal::MotorDriver integrated_driver(integrated_can, app::motorMap(bindings), limits);
+    const control::MitCommandPipeline::JointNames names{JOINT_NAMES[0], JOINT_NAMES[1], JOINT_NAMES[2]};
+    control::MitCommandPipeline original(original_driver, std::make_unique<FixedGravityModel>(),
+                                        original_config, names);
+    control::MitCommandPipeline integrated(integrated_driver, std::make_unique<FixedGravityModel>(),
+                                          integrated_config, names);
+    for (auto* can : {&original_can, &integrated_can})
+        for (std::uint8_t id = 1; id <= 3; ++id)
+            can->incoming.push_back(positionFeedback(id, 0.05F * id));
+    original_driver.poll();
+    integrated_driver.poll();
+
+    ControlStates states{};
+    Mode mode = Mode::Off;
+    check(original_driver.enableAll() == hal::MotorCommandResult::Sent, "legacy mode enables");
+    check(selectPoweredMode(Mode::Feedforward, mode, integrated_driver, integrated,
+                            integrated_config, bindings, states), "raven_main mode 2 enables");
+
+    const auto t0 = Clock::now();
+    original.reset(t0);
+    integrated.reset(t0);
+    control::MitCommandPipeline::Commands legacy_commands{};
+    for (std::size_t i = 0; i < legacy_commands.size(); ++i) {
+        auto& cmd = legacy_commands[i];
+        cmd.target_position_rad = static_cast<float>(0.05F * (i + 1));
+        cmd.kp = config::effectivePositionKp(original_config, bindings[i]->position_control.kp);
+        cmd.kd = config::effectivePositionKd(original_config, bindings[i]->position_control.kd);
+    }
+    for (const auto elapsed : {0ms, 25ms, 75ms, 125ms}) {
+        if (elapsed > 0ms) {
+            for (auto* can : {&original_can, &integrated_can})
+                for (std::uint8_t id = 1; id <= 3; ++id)
+                    can->incoming.push_back(operationFeedback(id, 0.18 * id));
+            original_driver.poll();
+            integrated_driver.poll();
+        }
+
+        original_can.sent.clear();
+        integrated_can.sent.clear();
+        const auto legacy_result = original.send(legacy_commands, t0 + elapsed);
+        sendMultiControl(integrated, integrated_config, states, t0 + elapsed);
+        check(legacy_result.all_sent && original_can.sent.size() == 3 &&
+              integrated_can.sent.size() == 3, "legacy and integrated FF each send all three axes");
+        for (std::size_t i = 0; i < std::min(original_can.sent.size(), integrated_can.sent.size()); ++i) {
+            const auto& a = original_can.sent[i];
+            const auto& b = integrated_can.sent[i];
+            check(a.id == b.id && a.dlc == b.dlc && a.data == b.data,
+                  "legacy and integrated FF send identical bytes at " + std::to_string(elapsed.count()) + " ms");
+        }
+    }
+    check(original.gravityRampFactor() == 1.0 && integrated.gravityRampFactor() == 1.0,
+          "both FF paths complete the original gravity ramp");
+}
+
+void testIntegratedSourceTargets()
+{
+    using namespace raven_control;
+    using namespace raven_control::app;
+    const auto config = runtimeConfig();
+    const auto limits = limiters();
+    const JointVector home{0.1, -0.2, 0.3};
+    const std::array<JointVector, 2> taught{{{0.2,-0.25,0.4}, {0.3,-0.35,0.5}}};
+    TeachSession teach;
+    for (const auto& pose : taught)
+        check(teachKey(teach, ' ', pose, limits) == TeachResult::Recording, "Teach captures with Space");
+    check(teachKey(teach, '\n', {}, limits) == TeachResult::Finished, "Teach finishes with Enter");
+    const auto plan = buildSafePlan(teach, home, bindConfiguredJoints(config), limits);
+    check(plan.size() == 3, "two taught points plus the original return segment");
+    if (plan.size() == 3) {
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            const auto end = plan[i].trajectory.sample(plan[i].trajectory.duration_seconds);
+            const auto& goal = i < taught.size() ? taught[i] : home;
+            for (std::size_t j = 0; j < goal.size(); ++j)
+                check(std::abs(end.position[j]-goal[j]) < 1e-9, "Teach replays recorded order then start pose");
+        }
+    }
+
+    ControlStates states{};
+    seedTargets(states, home);
+    adjustTarget(states, 'w');
+    adjustTarget(states, 'e');
+    adjustTarget(states, 'r');
+    const auto one_degree = PI / 180;
+    check(states[0].target_rad == home[0]+one_degree &&
+          states[1].target_rad == home[1]-one_degree &&
+          states[2].target_rad == home[2]+one_degree, "jog keeps the original 1 degree directions");
+
+    const auto script = loadMotionScript(RAVEN_INTEGRATION_SCRIPT);
+    check(script.phases.size() == 11 &&
+          std::abs(script.phases.front().target_rad[0] - 30 * one_degree) < 1e-12 &&
+          std::abs(script.phases[1].target_rad[0] + 30 * one_degree) < 1e-12,
+          "script preserves original phase count, order and targets");
+    const auto coordinated = makeCoordinatedPlan(home);
+    check(std::abs(coordinated[0].target_rad[0] - (home[0] + 50 * one_degree)) < 1e-12 &&
+          std::abs(coordinated[1].target_rad[1] - (home[1] + 0.5 * one_degree)) < 1e-12 &&
+          coordinated[2].target_rad == home, "coordinated motion keeps Pose A/B/Home targets");
+}
+#endif
+
 }  // namespace
 
 int main()
@@ -342,6 +555,11 @@ int main()
     testAddsGravityToEveryJointAndDispatchesOnce();
     testStaleFeedbackEntersExistingHalHold();
     testDisabledPositionControlForcesZeroGainsButKeepsGravity();
+#ifdef RAVEN_TEST_INTEGRATED_APP
+    testIntegratedModes();
+    testFeedforwardMatchesLegacyOnWire();
+    testIntegratedSourceTargets();
+#endif
     if (failures != 0) {
         std::cerr << failures << " MIT pipeline test(s) failed\n";
         return 1;
