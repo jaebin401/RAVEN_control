@@ -89,12 +89,11 @@ MitCommandPipeline::lastAppliedFeedforwardTorque() const noexcept
     return last_applied_feedforward_torque_nm_;
 }
 
-bool MitCommandPipeline::prepareFeedforward(
+MitCommandPipelineResult MitCommandPipeline::send(
     const Commands& commands,
-    std::chrono::steady_clock::time_point now,
-    MitCommandPipelineResult& result,
-    dynamics::JointVector& requested_feedforward_torque_nm)
+    std::chrono::steady_clock::time_point now)
 {
+    MitCommandPipelineResult result;
     dynamics::JointVector positions{};
     bool feedback_fresh = true;
 
@@ -120,88 +119,71 @@ bool MitCommandPipeline::prepareFeedforward(
         if (!finite(commands[index])) {
             result.error = "Non-finite MIT command for '" +
                 joint_names_[index] + "'";
-            return false;
+            return result;
         }
         if (result.gravity.torque_clamped[index]) {
             result.error = "Gravity torque reached configured limit for '" +
                 joint_names_[index] + "'";
-            return false;
+            return result;
         }
 
-        requested_feedforward_torque_nm[index] =
+        result.final_feedforward_torque_nm[index] =
             result.gravity.commanded_torque_nm[index] +
             commands[index].application_feedforward_torque_nm;
-        if (!std::isfinite(requested_feedforward_torque_nm[index])) {
+        if (!std::isfinite(result.final_feedforward_torque_nm[index])) {
             result.error = "Non-finite combined feedforward torque for '" +
                 joint_names_[index] + "'";
-            return false;
+            return result;
         }
 
         const auto* joint = config_.findJoint(joint_names_[index]);
         const double motor_torque = hal::jointToMotorTorque(
             joint->position_sign,
             joint->joint_to_motor_ratio,
-            requested_feedforward_torque_nm[index]);
+            result.final_feedforward_torque_nm[index]);
         if (std::abs(motor_torque) >
             hal::RS02_OPERATION_MAX_TORQUE_NM) {
             result.error = "Combined feedforward torque exceeds RS02 range for '" +
                 joint_names_[index] + "'";
-            return false;
+            return result;
         }
-    }
-
-    return true;
-}
-
-MitCommandPipelineResult MitCommandPipeline::send(
-    const Commands& commands,
-    std::chrono::steady_clock::time_point now)
-{
-    MitCommandPipelineResult result;
-    result.motor_results.fill(hal::MotorCommandResult::NotAttempted);
-    bool holding = driver_.feedbackHoldLatched();
-    dynamics::JointVector requested_torque_nm{};
-    if (!holding &&
-        !prepareFeedforward(commands, now, result, requested_torque_nm)) {
-        return result;
     }
 
     for (std::size_t index = 0; index < commands.size(); ++index) {
         const auto& command = commands[index];
-        double transmitted_torque_nm = 0.0;
-        const auto motor_result = holding
-            ? driver_.sendFeedbackHold(joint_names_[index], &transmitted_torque_nm)
-            : driver_.sendMitCommand(
-                joint_names_[index],
-                command.target_position_rad,
-                command.target_velocity_rad_s,
-                config::effectivePositionKp(config_, command.kp),
-                config::effectivePositionKd(config_, command.kd),
-                requested_torque_nm[index],
-                &transmitted_torque_nm);
-        result.motor_results[index] = motor_result;
+        const double effective_kp = config::effectivePositionKp(
+            config_, command.kp);
+        const double effective_kd = config::effectivePositionKd(
+            config_, command.kd);
+        result.motor_results[index] = driver_.sendMitCommand(
+            joint_names_[index],
+            command.target_position_rad,
+            command.target_velocity_rad_s,
+            effective_kp,
+            effective_kd,
+            result.final_feedforward_torque_nm[index]);
 
-        switch (motor_result) {
-        case hal::MotorCommandResult::TargetClamped:
+        const auto motor_result = result.motor_results[index];
+        if (motor_result == hal::MotorCommandResult::TargetClamped) {
             result.target_clamped = true;
-            break;
-        case hal::MotorCommandResult::FeedbackHold:
-            holding = true;
-            break;
-        case hal::MotorCommandResult::Sent:
-            break;
-        default:
+            continue;
+        }
+        if (motor_result == hal::MotorCommandResult::FeedbackHold) {
+            result.feedback_hold = true;
+            result.final_feedforward_torque_nm =
+                last_applied_feedforward_torque_nm_;
+            return result;
+        }
+        if (motor_result != hal::MotorCommandResult::Sent) {
             result.error = "MIT command failed for '" +
                 joint_names_[index] + "': " + hal::toString(motor_result);
             return result;
         }
-        result.transmitted[index] = true;
-        result.final_feedforward_torque_nm[index] = transmitted_torque_nm;
-        last_applied_feedforward_torque_nm_[index] = transmitted_torque_nm;
     }
 
-    result.feedback_hold = holding;
-    result.all_sent = !holding;
+    result.all_sent = true;
+    last_applied_feedforward_torque_nm_ =
+        result.final_feedforward_torque_nm;
     return result;
 }
 
