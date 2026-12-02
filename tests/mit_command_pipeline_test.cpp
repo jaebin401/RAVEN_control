@@ -4,6 +4,7 @@
 
 #ifdef RAVEN_TEST_INTEGRATED_APP
 #include "raven_control/app/quintic.hpp"
+#include "raven_control/app/terminal.hpp"
 #include "raven_control/hal/mit_torque_codec.hpp"
 #endif
 
@@ -341,6 +342,25 @@ void testDisabledPositionControlForcesZeroGainsButKeepsGravity()
 }
 
 #ifdef RAVEN_TEST_INTEGRATED_APP
+void testIntegratedSignalHandler()
+{
+    using raven_control::app::handleSignal;
+    using raven_control::app::stop_requested;
+
+    for (const int signal : {SIGINT, SIGTERM}) {
+        const auto previous = std::signal(signal, handleSignal);
+        check(previous != SIG_ERR, "register integrated stop handler");
+        if (previous == SIG_ERR)
+            continue;
+
+        stop_requested = 0;
+        check(std::raise(signal) == 0 && stop_requested == 1,
+              "integrated signal handler requests a stop");
+        std::signal(signal, previous);
+    }
+    stop_requested = 0;
+}
+
 void testIntegratedModes()
 {
     using namespace std::chrono_literals;
@@ -556,6 +576,7 @@ int main()
     testStaleFeedbackEntersExistingHalHold();
     testDisabledPositionControlForcesZeroGainsButKeepsGravity();
 #ifdef RAVEN_TEST_INTEGRATED_APP
+    testIntegratedSignalHandler();
     testIntegratedModes();
     testFeedforwardMatchesLegacyOnWire();
     testIntegratedSourceTargets();

@@ -11,6 +11,11 @@ namespace raven_control::app {
 
 volatile std::sig_atomic_t stop_requested = 0;
 
+void handleSignal(int)
+{
+    stop_requested = 1;
+}
+
 TerminalMode::TerminalMode()
 {
     if (::tcgetattr(STDIN_FILENO, &original_) != 0) {
